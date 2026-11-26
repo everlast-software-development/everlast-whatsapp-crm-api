@@ -47,6 +47,8 @@ const REMOVED = [
 const ENDPOINTS = [
   // audit
   ["GET", "/api/audit", "audit:read"],
+  // the clinic's appointments (Dok32, read-only); a bad date → 400 past the guard
+  ["GET", "/api/appointments?date=bad", "appointment:read"],
   // saved replies
   ["GET", "/api/saved-replies", "saved_reply:read"],
   ["POST", "/api/saved-replies", "saved_reply:write"],

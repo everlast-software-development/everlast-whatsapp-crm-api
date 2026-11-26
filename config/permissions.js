@@ -99,6 +99,9 @@ const ALL_PERMISSIONS = [
   // The Supervision page: every agent's chats, who is waiting, outcomes,
   // follow-ups. SUPERVISOR and ADMIN.
   "team:supervise",
+  // The Appointments page: the clinic's appointments read from Dok32
+  // (read-only) — patient names and phones. SUPERVISOR and ADMIN.
+  "appointment:read",
   // Lifting a patient's opt-out (any source). ADMIN only, via "*": recording
   // an opt-out is easy for everyone, taking one back is not.
   "optout:lift",
@@ -156,6 +159,7 @@ const ROLE_PERMISSIONS = {
     "media:upload", "media:read",
     "number:read", "number:use_any",
     "team:supervise",
+    "appointment:read",
     "campaign:read", "flow:results",
     "stats:read", "stats:team",
   ],

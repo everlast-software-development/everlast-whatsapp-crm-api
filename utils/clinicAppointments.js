@@ -1,0 +1,172 @@
+// One day's appointments from the clinic system (Dok32), read-only, shaped
+// for the Appointments page: who is coming, when, with whom, their status in
+// Dok32 — and whether the appointment confirmation message would go to them.
+//
+// Dok32 facts this relies on (studied 2026-11-26):
+//   - "196".clinic_patient_appointment; starttime/endtime are epoch ms (UTC).
+//   - The phone is on the patient file (private_patient by patientkey); the
+//     appointment's own copy is mostly empty. Temporary patients have theirs
+//     on company_temp_patient.
+//   - Confirmation is the status (statusid → reference_value), not a column.
+//   - categoryid 562 = a break, not a patient. Bookings of ≤ 5 minutes in the
+//     "Public Point" column are placeholders.
+// Nothing is sent from here and nothing is written to Dok32.
+
+const prisma = require("../config/prisma");
+const dok32 = require("./dok32");
+
+const TZ = "Asia/Dubai";
+const BREAK_CATEGORY = 562;
+
+// Dok32 status ids (reference_value, parentcode _APPOINTMENT_STATUS).
+const STATUS_GROUP = {
+  31: "unconfirmed",
+  60: "no_answer", 61: "no_answer",
+  70: "confirmed", 76: "confirmed", 707: "confirmed",
+  33: "arrived", 34: "arrived", 117: "arrived", 81: "arrived", 41: "arrived",
+  36: "done",
+  37: "cancelled", 72: "cancelled", 73: "cancelled", 74: "cancelled", 75: "cancelled",
+  778: "cancelled", 779: "cancelled", 780: "cancelled", 797: "cancelled", 798: "cancelled",
+  799: "cancelled", 800: "cancelled", 801: "cancelled", 1416: "cancelled", 1417: "cancelled",
+  1418: "cancelled", 1419: "cancelled", 1420: "cancelled", 1421: "cancelled",
+};
+// Who the confirmation message goes to: not confirmed yet.
+const ASK_STATUSES = new Set([31, 60]);
+
+const SQL = `
+  SELECT
+    a.id::text AS id,
+    a.starttime::text AS starttime,
+    a.endtime::text AS endtime,
+    coalesce(pp.firstname, tp.firstname, a.patientfirstname) AS first_name,
+    coalesce(pp.lastname, tp.lastname, a.patientlastname) AS last_name,
+    coalesce(nullif(pp.mobilephonenumberclear, ''), nullif(a.patientmobilephonenumberclear, ''), nullif(tp.mobilephonenumberclear, '')) AS mobile,
+    pp.smslanguagecode AS language,
+    trim(concat_ws(' ', m.firstname, m.lastname)) AS provider,
+    cat.name AS session,
+    dp.name AS room,
+    st.name AS status,
+    a.statusid::int AS status_id
+  FROM {schema}.clinic_patient_appointment a
+  LEFT JOIN {schema}.private_patient pp ON pp.key = a.patientkey
+  LEFT JOIN {schema}.company_temp_patient tp ON tp.id = a.companytemppatientid
+  LEFT JOIN {schema}.member m ON m.id = a.dentistid
+  LEFT JOIN {schema}.reference_value cat ON cat.id = a.categoryid
+  LEFT JOIN {schema}.reference_value st ON st.id = a.statusid
+  LEFT JOIN {schema}.dental_point dp ON dp.id = a.dentalpointid
+  WHERE a.starttime >= (extract(epoch FROM ($1::date)::timestamp AT TIME ZONE '${TZ}') * 1000)::bigint
+    AND a.starttime <  (extract(epoch FROM ($1::date + 1)::timestamp AT TIME ZONE '${TZ}') * 1000)::bigint
+    AND a.deleted IS NOT TRUE
+    AND a.categoryid IS DISTINCT FROM ${BREAK_CATEGORY}
+    AND (a.patientkey IS NOT NULL OR a.companytemppatientid IS NOT NULL)
+  ORDER BY a.starttime, last_name`;
+
+// "*VIP* Butti", "**ADNOC** Mohammed", invisible direction marks → "Butti", "Mohammed".
+function cleanName(s) {
+  return String(s || "")
+    .replace(/[‎‏‪-‮⁦-⁩]/g, "")
+    .replace(/\*+[^*]*\*+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/(^|\s)(\p{Ll})/gu, (m, sp, c) => sp + c.toUpperCase());
+}
+
+// The provider as the message would name them — a suggestion until the clinic
+// confirms each name: a column that isn't a person → "our specialist";
+// "DrMira Gad" → "Dr. Mira Gad"; "SEENU PRASAD" → "Seenu Prasad".
+function providerInMessage(raw) {
+  const s = String(raw || "").trim();
+  if (!s || /^B F\d+$/i.test(s) || /public point/i.test(s)) return "our specialist";
+  const dr = s.match(/^Dr\.?\s*(.+)$/i);
+  if (dr) return `Dr. ${cleanName(dr[1])}`;
+  return cleanName(s.toLowerCase());
+}
+
+const fmt = (ms, opts) => new Date(Number(ms)).toLocaleString("en-GB", { timeZone: TZ, ...opts });
+// 6:30 pm
+const timeOf = (ms) => fmt(ms, { hour: "numeric", minute: "2-digit", hour12: true }).replace(/\s*([ap])\.?m\.?$/i, " $1m").toLowerCase();
+// 27/11/2026
+const dateOf = (ms) => fmt(ms, { day: "2-digit", month: "2-digit", year: "numeric" });
+
+/** Today in Dubai as YYYY-MM-DD. */
+function todayInClinic() {
+  return new Date().toLocaleDateString("en-CA", { timeZone: TZ });
+}
+
+// The patient's contact (and latest chat) in the CRM, by phone.
+async function crmLinks(phones) {
+  const digits = [...new Set(phones.filter(Boolean))];
+  if (!digits.length) return new Map();
+  const customers = await prisma.customer.findMany({
+    where: { phone: { in: [...digits, ...digits.map((d) => `+${d}`)] } },
+    select: {
+      id: true,
+      phone: true,
+      conversations: { select: { id: true }, orderBy: { lastMessageAt: { sort: "desc", nulls: "last" } }, take: 1 },
+    },
+  });
+  return new Map(customers.map((c) => [c.phone.replace(/^\+/, ""), { customerId: c.id, conversationId: c.conversations[0]?.id ?? null }]));
+}
+
+/**
+ * @param date YYYY-MM-DD (clinic time)
+ * @returns { date, appointments: [...], summary }
+ * @throws dok32.Dok32Unavailable when the clinic system can't be reached
+ */
+async function appointmentsOn(date) {
+  const rows = await dok32.query(SQL, [date]);
+  const links = await crmLinks(rows.map((r) => r.mobile));
+
+  const messagedPhones = new Map(); // phone → time of the appointment its message is for
+  const appointments = rows.map((r) => {
+    const minutes = Math.round((Number(r.endtime) - Number(r.starttime)) / 60000);
+    const group = STATUS_GROUP[r.status_id] || "other";
+    let whyNot = null;
+    if (!r.mobile) whyNot = "No phone number";
+    else if (/public point/i.test(r.provider || "") && minutes <= 5) whyNot = "5-minute placeholder";
+    else if (!ASK_STATUSES.has(r.status_id)) whyNot = group === "cancelled" ? "Cancelled or missed" : `Already ${r.status}`;
+    else if (messagedPhones.has(r.mobile)) whyNot = `Same phone already gets the ${messagedPhones.get(r.mobile)} one`;
+    if (!whyNot) messagedPhones.set(r.mobile, timeOf(r.starttime));
+
+    const link = links.get(r.mobile) || null;
+    return {
+      id: r.id,
+      startsAt: new Date(Number(r.starttime)).toISOString(),
+      date: dateOf(r.starttime),
+      time: timeOf(r.starttime),
+      endTime: timeOf(r.endtime),
+      minutes,
+      name: cleanName(`${r.first_name || ""} ${r.last_name || ""}`),
+      phone: r.mobile ? `+${r.mobile}` : null,
+      language: r.language === "ar" ? "ar" : "en",
+      provider: r.provider || null,
+      providerInMessage: providerInMessage(r.provider),
+      session: r.session || null,
+      room: r.room || null,
+      statusId: r.status_id,
+      status: r.status || "Unknown",
+      statusGroup: group,
+      willBeSent: !whyNot,
+      whyNot,
+      customerId: link?.customerId ?? null,
+      conversationId: link?.conversationId ?? null,
+    };
+  });
+
+  const byGroup = {};
+  for (const a of appointments) byGroup[a.statusGroup] = (byGroup[a.statusGroup] || 0) + 1;
+  return {
+    date,
+    timezone: TZ,
+    fetchedAt: new Date().toISOString(),
+    appointments,
+    summary: {
+      appointments: appointments.length,
+      patients: new Set(appointments.map((a) => a.phone || a.id)).size,
+      messages: appointments.filter((a) => a.willBeSent).length,
+      byGroup,
+    },
+  };
+}
+
+module.exports = { appointmentsOn, todayInClinic, cleanName, providerInMessage };
