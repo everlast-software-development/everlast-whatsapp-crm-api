@@ -891,8 +891,11 @@ const processChangePayload = async (body) => {
     // agent gets it, so the team doesn't race for it. A STOP needs no one.
     const stopping = optIntent === "OUT" || optIntent === "OUT_ALL";
     if (!conversation.assignedAgentId && !stopping) {
-      flowDone.then(async () => {
-        const aiTook = await aiAssistant.handleInbound({ numberId: number.id, conversation, customer, message, rawType, content, name, optIntent });
+      flowDone.then(async ({ consumed } = {}) => {
+        // A message the flow took (a tap on its button, an answer to its
+        // question) is the flow's — even when that tap ended the flow, so the
+        // AI never answers it a second time.
+        const aiTook = !consumed && (await aiAssistant.handleInbound({ numberId: number.id, conversation, customer, message, rawType, content, name, optIntent }));
         if (!aiTook) await autoAssign(conversation.id, { reason: "new message" });
       });
     }
