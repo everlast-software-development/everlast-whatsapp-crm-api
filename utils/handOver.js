@@ -24,7 +24,7 @@ async function handOver(fromUserId, toUserId, actor, { reason = "hand over" } = 
 
   await prisma.conversation.updateMany({
     where: { id: { in: chats.map((c) => c.id) }, assignedAgentId: fromUserId },
-    data: { assignedAgentId: to ? to.id : null },
+    data: { assignedAgentId: to ? to.id : null, assignedAt: to ? new Date() : null, assignedAuto: false },
   });
   // Back to the queue: shared out to the agents who are online (never straight
   // back to the person handing them over).

@@ -273,7 +273,8 @@ async function sendBot(ctx, { kind, text, mediaType, mediaUrl, footer, header, b
 async function handToTeam(ctx, { agent = null, alert = {} } = {}) {
   const updated = await prisma.conversation.update({
     where: { id: ctx.conversation.id },
-    data: { status: "OPEN", ...(agent ? { assignedAgentId: agent.id } : {}) },
+    // A flow's Assign step naming a person: theirs, like a hand assignment.
+    data: { status: "OPEN", ...(agent ? { assignedAgentId: agent.id, assignedAt: new Date(), assignedAuto: false } : {}) },
     select: { assignedAgent: { select: { id: true, username: true } } },
   });
   let announced = false;

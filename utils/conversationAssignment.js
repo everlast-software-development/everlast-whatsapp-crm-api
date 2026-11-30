@@ -33,7 +33,8 @@ async function claimIfUnassigned({ conversationId, numberId, user }) {
 
   const { count } = await prisma.conversation.updateMany({
     where: { id: conversationId, assignedAgentId: null },
-    data: { assignedAgentId: user.id },
+    // Taken by replying: theirs for good, not a reservation.
+    data: { assignedAgentId: user.id, assignedAt: new Date(), assignedAuto: false },
   });
   if (count === 0) return false;
   // A person has it now: the store's AI stops (utils/aiAssistant.js).
@@ -149,7 +150,7 @@ async function claimBeforeSend(conversation, user, confirmedOtherOwner) {
 async function releaseClaim(conversation, user) {
   const { count } = await prisma.conversation.updateMany({
     where: { id: conversation.id, assignedAgentId: user.id },
-    data: { assignedAgentId: null },
+    data: { assignedAgentId: null, assignedAt: null, assignedAuto: false },
   });
   if (!count) return;
   emitToNumber(conversation.whatsappNumberId, "conversation.assigned", { conversationId: conversation.id, agentId: null, agentUsername: null });

@@ -113,7 +113,8 @@ function autoAssign(conversationId, { reason = "new chat", duringFlow = false, n
 
     const { count } = await prisma.conversation.updateMany({
       where: { id: conversationId, assignedAgentId: null },
-      data: { assignedAgentId: agent.id },
+      // A reservation until they answer (releaseUnanswered, below).
+      data: { assignedAgentId: agent.id, assignedAt: new Date(), assignedAuto: true },
     });
     if (!count) return null;
     lastGiven.set(agent.id, Date.now());
@@ -182,9 +183,63 @@ async function shareBacklog() {
   }
 }
 
+// An automatic assignment the agent didn't act on: the patient is still
+// waiting the set minutes after the chat was given (Settings → Assigning
+// chats, replyWithinMinutes; 0 = never). The chat goes back to Unassigned and
+// straight on to the next online agent (not the same one, for a while). A
+// chat someone took by hand, or anyone answered, is left alone — answering
+// stops the patient's wait (awaitingReplySince), which is what this checks.
+async function releaseUnanswered() {
+  if (!enabled()) return 0;
+  const minutes = Number(getSetting("autoAssign")?.replyWithinMinutes ?? 15);
+  if (!(minutes > 0)) return 0;
+  const cutoff = new Date(Date.now() - minutes * 60 * 1000);
+  try {
+    const stale = await prisma.conversation.findMany({
+      where: {
+        assignedAuto: true,
+        assignedAgentId: { not: null },
+        assignedAt: { lte: cutoff },
+        awaitingReplySince: { not: null, lte: cutoff },
+        status: { not: "RESOLVED" },
+        aiActiveAt: null,
+        flowRuns: { none: { status: "ACTIVE" } },
+      },
+      select: { id: true, whatsappNumberId: true, assignedAgentId: true, assignedAgent: { select: { username: true } } },
+      take: 50,
+    });
+    let released = 0;
+    for (const c of stale) {
+      const { count } = await prisma.conversation.updateMany({
+        where: { id: c.id, assignedAgentId: c.assignedAgentId, assignedAuto: true },
+        data: { assignedAgentId: null, assignedAt: null, assignedAuto: false },
+      });
+      if (!count) continue;
+      released++;
+      rememberReleased([c.id], c.assignedAgentId);
+      emitToNumber(c.whatsappNumberId, "conversation.assigned", { conversationId: c.id, agentId: null, agentUsername: null });
+      emitToNumber(c.whatsappNumberId, "conversation.updated", { conversationId: c.id });
+      logAudit({
+        action: "conversation.unassigned",
+        actor: null,
+        targetType: "conversation",
+        targetId: c.id,
+        details: { previousAgentId: c.assignedAgentId, previousAgentUsername: c.assignedAgent?.username || null, reason: `no reply within ${minutes} minutes of automatic assignment` },
+      });
+      // On to the next online agent now, rather than at the next backlog round.
+      await autoAssign(c.id, { reason: "no reply from the first agent" });
+    }
+    return released;
+  } catch (err) {
+    console.error("[AutoAssign] release failed:", err.message);
+    return 0;
+  }
+}
+
 function startBacklogSharing() {
   setTimeout(shareBacklog, 30 * 1000);
   setInterval(shareBacklog, BACKLOG_ROUND_MS).unref?.();
+  setInterval(releaseUnanswered, BACKLOG_ROUND_MS).unref?.();
 }
 
-module.exports = { autoAssign, shareBacklog, startBacklogSharing, rememberReleased, rankAgents };
+module.exports = { autoAssign, shareBacklog, releaseUnanswered, startBacklogSharing, rememberReleased, rankAgents };

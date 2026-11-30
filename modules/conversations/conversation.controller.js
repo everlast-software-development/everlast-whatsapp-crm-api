@@ -25,6 +25,16 @@ const VIEWS = {
   campaign_replies: () => ({ messages: { some: { campaignRecipientId: { not: null } } }, ...NOT_RESOLVED }),
   // My follow-ups: chats I own (or set to Follow up), soonest due first.
   follow_ups: (req) => ({ outcome: "FOLLOW_UP", OR: [{ assignedAgentId: req.user.id }, { assignedAgentId: null, outcomeById: req.user.id }] }),
+  // Patients waiting for a person: their last message has no reply from the
+  // team yet (a flow or bot answer stops the clock — utils/followUp.js).
+  // Longest wait first.
+  waiting: () => ({ awaitingReplySince: { not: null }, ...NOT_RESOLVED }),
+  // Closed matters. A patient writing again reopens the chat.
+  resolved: () => ({ status: "RESOLVED" }),
+};
+const ORDER = {
+  follow_ups: { followUpAt: { sort: "asc", nulls: "last" } },
+  waiting: { awaitingReplySince: { sort: "asc", nulls: "last" } },
 };
 
 const getAllConversations = async (req, res, next) => {
@@ -75,7 +85,7 @@ const getAllConversations = async (req, res, next) => {
         // "last"`, every conversation that never actually got a message
         // (e.g. a campaign recipient whose send failed before ever writing
         // lastMessageAt) would rank above every real, active conversation.
-        orderBy: view === "follow_ups" ? { followUpAt: { sort: "asc", nulls: "last" } } : { lastMessageAt: { sort: "desc", nulls: "last" } },
+        orderBy: ORDER[view] || { lastMessageAt: { sort: "desc", nulls: "last" } },
         skip,
         take: limit,
       }),
@@ -97,7 +107,7 @@ const getAllConversations = async (req, res, next) => {
 const getConversationCounts = async (req, res, next) => {
   try {
     const entries = await Promise.all(
-      ["mine", "unassigned", "campaign_replies", "follow_ups"].map(async (view) => [
+      ["mine", "unassigned", "campaign_replies", "follow_ups", "waiting"].map(async (view) => [
         view,
         await prisma.conversation.count({ where: { whatsappNumberId: req.numberId, ...VIEWS[view](req) } }),
       ]),
@@ -470,7 +480,8 @@ const assignConversation = async (req, res, next) => {
     // reassigning at the same moment — exactly one wins, the other is told.
     const { count } = await prisma.conversation.updateMany({
       where: { id: conversationId, assignedAgentId: existing.assignedAgentId },
-      data: { assignedAgentId: targetId },
+      // Given by a person: never taken back automatically.
+      data: { assignedAgentId: targetId, assignedAt: targetId ? new Date() : null, assignedAuto: false },
     });
     if (count === 0) {
       const now = await prisma.conversation.findUnique({ where: { id: conversationId }, select: { assignedAgent: { select: ASSIGNEE_SELECT } } });

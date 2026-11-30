@@ -815,6 +815,14 @@ const processChangePayload = async (body) => {
     // (Not interested / No answer / Booked) would only be stale. Any message
     // counts, a STOP keyword included: opt-out is recorded above, separately.
     const clearingOutcome = Boolean(conversation.outcome || conversation.followUpAt);
+    // A reopened chat goes back to its owner when they're online; when they
+    // aren't, it returns to Unassigned so an online agent gets it (below).
+    let ownerAway = false;
+    const previousOwnerId = conversation.assignedAgentId;
+    if (reopening && previousOwnerId) {
+      const owner = await prisma.user.findUnique({ where: { id: previousOwnerId }, select: { status: true, isActive: true } });
+      ownerAway = !owner || !owner.isActive || owner.status !== "ONLINE";
+    }
 
     await prisma.conversation.update({
       where: { id: conversation.id },
@@ -832,8 +840,20 @@ const processChangePayload = async (body) => {
           : {}),
         // Reopening a resolved chat starts fresh: the wait from now.
         ...(reopening ? { status: "OPEN", awaitingReplySince: new Date() } : {}),
+        ...(ownerAway ? { assignedAgentId: null, assignedAt: null, assignedAuto: false } : {}),
       },
     });
+    if (ownerAway) {
+      conversation.assignedAgentId = null; // so automatic assignment below picks an online agent
+      emitToNumber(number.id, "conversation.assigned", { conversationId: conversation.id, agentId: null, agentUsername: null });
+      logAudit({
+        action: "conversation.unassigned",
+        actor: null,
+        targetType: "conversation",
+        targetId: conversation.id,
+        details: { previousAgentId: previousOwnerId, reason: "the patient wrote again while the owner was offline" },
+      });
+    }
 
     if (clearingOutcome) {
       emitToNumber(number.id, "conversation.outcome", { conversationId: conversation.id, outcome: null });
@@ -895,7 +915,10 @@ const processChangePayload = async (body) => {
         // A message the flow took (a tap on its button, an answer to its
         // question) is the flow's — even when that tap ended the flow, so the
         // AI never answers it a second time.
-        const aiTook = !consumed && (await aiAssistant.handleInbound({ numberId: number.id, conversation, customer, message, rawType, content, name, optIntent }));
+        // Nor is it given to an agent: the flow answered it (or hands over
+        // itself, with its own assignment).
+        if (consumed) return;
+        const aiTook = await aiAssistant.handleInbound({ numberId: number.id, conversation, customer, message, rawType, content, name, optIntent });
         if (!aiTook) await autoAssign(conversation.id, { reason: "new message" });
       });
     }

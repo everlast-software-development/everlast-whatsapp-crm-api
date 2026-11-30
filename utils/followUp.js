@@ -22,7 +22,8 @@ const patientWroteData = (conversation, at = new Date()) =>
 async function staffReplied(conversationId, at = new Date()) {
   await prisma.conversation.updateMany({
     where: { id: conversationId },
-    data: { awaitingReplySince: null, lastAgentReplyAt: at },
+    // Answered: an automatic assignment is now the owner's for good (autoAssign.releaseUnanswered).
+    data: { awaitingReplySince: null, lastAgentReplyAt: at, assignedAuto: false },
   });
 }
 

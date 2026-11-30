@@ -409,6 +409,12 @@ model Conversation {
   whatsappNumber        WhatsAppNumber     @relation(fields: [whatsappNumberId], references: [id])
   assignedAgentId       Int?
   assignedAgent         User?              @relation("AssignedConversations", fields: [assignedAgentId], references: [id])
+  // When the current owner got the chat, and whether automatic assignment gave
+  // it (utils/autoAssign.js). An automatic assignment is a reservation: if the
+  // patient is still waiting after the set minutes, the chat goes back to
+  // Unassigned. A chat given by hand (or taken by replying) is never taken back.
+  assignedAt            DateTime?
+  assignedAuto          Boolean            @default(false)
   // The store's AI (utils/aiAssistant.js): answering this chat since — set
   // while it handles a chat nobody owns (automatic assignment waits), cleared
   // when a person takes it or the AI hands it over.

@@ -67,6 +67,7 @@ const ENDPOINTS = [
   ["POST", "/api/campaigns", "campaign:write"],
   ["PUT", `/api/campaigns/${NOPE}`, "campaign:write"],
   ["DELETE", `/api/campaigns/${NOPE}`, "campaign:write"],
+  ["GET", `/api/campaigns/${NOPE}/export`, "campaign:read"],
   ["GET", `/api/campaigns/${NOPE}/resend-options`, "campaign:write"],
   ["POST", `/api/campaigns/${NOPE}/resend`, "campaign:write"],
   ["POST", `/api/campaigns/${NOPE}/submit`, "campaign:write"],
