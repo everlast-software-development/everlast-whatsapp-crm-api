@@ -557,6 +557,9 @@ async function runCampaign(campaignId) {
           campaignId: { not: campaignId },
           sentAt: { gte: new Date(Date.now() - frequencyCapDays * 24 * 60 * 60 * 1000) },
           campaign: { whatsappNumberId: numberId },
+          // Accepted by Meta but failed later (e.g. its marketing limit, 131049):
+          // they never got it, so it doesn't count — or a resend to them would be skipped.
+          NOT: { message: { is: { status: "FAILED" } } },
         },
         orderBy: { sentAt: "desc" },
         select: { sentAt: true, campaign: { select: { name: true } } },
@@ -1151,9 +1154,12 @@ const getCampaign = async (req, res, next) => {
       prisma.campaignRecipient.count({ where: { campaignId: id, repliedAt: { not: null } } }),
     ]);
 
+    // Resends made from this campaign, and the one it was resent from.
+    const resends = await require("./campaignResend").resendsOf(id);
+
     res.status(200).json({
       success: true,
-      data: { ...campaign, deliveredCount: delivered, readCount: read, repliedCount },
+      data: { ...campaign, deliveredCount: delivered, readCount: read, repliedCount, resends },
     });
   } catch (err) {
     next(err);
@@ -1528,7 +1534,9 @@ const updateCampaign = async (req, res, next) => {
       const audience = await resolveAudience({ segmentId, recipientIds, audienceLists, whatsappNumberId: existing.whatsappNumberId });
       data.totalRecipients = audience.ids.length;
       data.segmentId = audience.segmentId;
-      data.audienceSnapshot = audience.snapshot;
+      // A resend stays linked to its original when the wizard saves it again.
+      const resend = existing.audienceSnapshot?.resend;
+      data.audienceSnapshot = resend ? { ...audience.snapshot, resend } : audience.snapshot;
       data.recipients = { create: audience.ids.map((cid) => ({ customerId: cid })) };
     }
 
@@ -2306,4 +2314,9 @@ module.exports = {
   testSendTemplate,
   processCampaign,
   refreshCampaignAudience,
+  // For modules/campaigns/campaignResend.js — the same checks a new campaign gets.
+  resolveAudience,
+  campaignNameTaken,
+  campaignHeaderMedia,
+  NOT_CONFIRMED,
 };

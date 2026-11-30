@@ -277,6 +277,16 @@ async function campaignSection(period) {
 // with the same source share a key and are added up together.
 function audienceOf(snapshot) {
   const snap = snapshot && typeof snapshot === "object" ? snapshot : {};
+  // A resend (modules/campaigns/campaignResend.js): its own row, named after the original.
+  if (snap.resend && snap.resend.fromCampaignId) {
+    return {
+      key: `RESEND:${snap.resend.fromCampaignId}`,
+      kind: "RESEND",
+      label: `Resend of: ${snap.resend.fromCampaignName || `#${snap.resend.fromCampaignId}`}`,
+      segmentId: null,
+      listIds: Array.isArray(snap.lists) ? snap.lists.filter((l) => l && l.id).map((l) => l.id) : [],
+    };
+  }
   if (snap.source === "SEGMENT") {
     return {
       key: `SEGMENT:${snap.segmentId ?? snap.segmentName ?? ""}`,
@@ -471,8 +481,10 @@ async function audienceSection(period) {
           SELECT COUNT(DISTINCT r."customerId")::int AS n
           FROM "CampaignRecipient" r
           JOIN "Campaign" c ON c.id = r."campaignId"
+          LEFT JOIN "Message" m ON m.id = r."messageId"
           WHERE r.status = 'SENT'
             AND r."sentAt" >= ${capSince}
+            AND (m.id IS NULL OR m.status <> 'FAILED')
             AND ${lineIs(numberId, 'c."whatsappNumberId"')}`
       : Promise.resolve(null),
   ]);
