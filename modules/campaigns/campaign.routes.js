@@ -3,6 +3,7 @@ const protect = require("../../middleware/auth");
 const requirePermission = require("../../middleware/permissions");
 const { resolveNumber } = require("../../middleware/whatsappNumber");
 const { getResendOptions, resendCampaign } = require("./campaignResend");
+const { exportCampaign } = require("./campaignExport");
 const {
   getCampaigns,
   getActiveCampaignProgress,
@@ -79,6 +80,8 @@ router.get("/:id/capacity", requirePermission("campaign:read"), getCampaignCapac
 
 // ── Building: campaign:write, stage-checked in the controller ──────────────
 router.post("/", requirePermission("campaign:write"), createCampaign);
+// Everything about one campaign, one row per recipient (campaignExport.js).
+router.get("/:id/export", requirePermission("campaign:read"), exportCampaign);
 // Resend: a new DRAFT built from a finished campaign's results (campaignResend.js).
 router.get("/:id/resend-options", requirePermission("campaign:write"), getResendOptions);
 router.post("/:id/resend", requirePermission("campaign:write"), resendCampaign);
