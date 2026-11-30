@@ -387,6 +387,24 @@ const submitForApproval = async (req, res, next) => {
     if (sampleParams.length > 0) {
       bodyComponent.example = { body_text: [sampleParams] };
     }
+    // Numbered blanks ({{1}}, {{2}}…) — a template filled by an automation
+    // (e.g. the appointment reminder), not by the app's named blanks. Meta
+    // needs an example for each; the person submitting types them.
+    const numbered = [...new Set([...String(template.body || "").matchAll(/\{\{\s*(\d+)\s*\}\}/g)].map((m) => Number(m[1])))].sort((a, b) => a - b);
+    if (numbered.length) {
+      if (sampleParams.length) {
+        return next(new AppError("Use either numbered blanks ({{1}}, {{2}}…) or named ones ({{first_name}}…) in one template, not both", 400, "TEMPLATE_INVALID", { field: "body" }));
+      }
+      const max = numbered[numbered.length - 1];
+      if (numbered.length !== max) {
+        return next(new AppError(`Numbered blanks must run {{1}}, {{2}}… with none skipped (this one goes up to {{${max}}} but misses some)`, 400, "TEMPLATE_INVALID", { field: "body" }));
+      }
+      const samples = (Array.isArray(req.body?.samples) ? req.body.samples : []).slice(0, max).map((s) => String(s ?? "").replace(/\s+/g, " ").trim().slice(0, 200));
+      if (samples.length < max || samples.some((s) => !s)) {
+        return next(new AppError(`Give Meta an example for each blank, {{1}} to {{${max}}}`, 400, "SAMPLES_REQUIRED", { count: max }));
+      }
+      bodyComponent.example = { body_text: [samples] };
+    }
     components.push(bodyComponent);
 
     if (template.footer) {
