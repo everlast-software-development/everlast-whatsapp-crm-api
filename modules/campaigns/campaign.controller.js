@@ -965,21 +965,41 @@ const assertAgentMayEdit = (campaign, user) => {
 
 // ── Handlers ────────────────────────────────────────────────────────────────
 
+// Campaigns still in play (drafts, approval, scheduled, running, paused) all
+// come back; finished ones (completed / cancelled) a page at a time —
+// ?historyPage=&historyLimit= (default 20, at most 1000 for the CSV export),
+// ?category= narrows both. The delivered / read / replied counts are worked
+// out only for the campaigns returned, so the cost no longer grows with the
+// whole history.
+const HISTORY_STATUSES = ["COMPLETED", "CANCELLED"];
 const getCampaigns = async (req, res, next) => {
   try {
-    const campaigns = await prisma.campaign.findMany({
-      where: { whatsappNumberId: req.numberId, deletedAt: null },
-      orderBy: { createdAt: "desc" },
-      include: {
-        template: { select: { id: true, name: true, category: true } },
-        submittedBy: { select: { id: true, name: true, username: true } },
-        reviewedBy: { select: { id: true, name: true, username: true } },
-        _count: { select: { recipients: true } },
-      },
-    });
+    const page = Math.max(1, parseInt(req.query.historyPage) || 1);
+    const limit = Math.min(1000, Math.max(1, parseInt(req.query.historyLimit) || 20));
+    const category = req.query.category && Object.values(CampaignCategory).includes(req.query.category) ? req.query.category : null;
+    const base = { whatsappNumberId: req.numberId, deletedAt: null, ...(category ? { category } : {}) };
+    const include = {
+      template: { select: { id: true, name: true, category: true } },
+      submittedBy: { select: { id: true, name: true, username: true } },
+      reviewedBy: { select: { id: true, name: true, username: true } },
+      _count: { select: { recipients: true } },
+    };
+    const [active, history, historyTotal, completedTotal, categoryRows] = await Promise.all([
+      prisma.campaign.findMany({ where: { ...base, status: { notIn: HISTORY_STATUSES } }, orderBy: { createdAt: "desc" }, include }),
+      prisma.campaign.findMany({ where: { ...base, status: { in: HISTORY_STATUSES } }, orderBy: { createdAt: "desc" }, include, skip: (page - 1) * limit, take: limit }),
+      prisma.campaign.count({ where: { ...base, status: { in: HISTORY_STATUSES } } }),
+      prisma.campaign.count({ where: { ...base, status: "COMPLETED" } }),
+      // Which categories exist at all on this line (for the filter chips).
+      prisma.campaign.groupBy({ by: ["category"], where: { whatsappNumberId: req.numberId, deletedAt: null } }),
+    ]);
+    const campaigns = [...active, ...history];
+    const meta = {
+      history: { page, limit, total: historyTotal, totalPages: Math.max(1, Math.ceil(historyTotal / limit)), completed: completedTotal },
+      categories: categoryRows.map((r) => r.category),
+    };
 
     if (campaigns.length === 0) {
-      return res.status(200).json({ success: true, data: [] });
+      return res.status(200).json({ success: true, data: [], ...meta });
     }
 
     const campaignIds = campaigns.map((c) => c.id);
@@ -1019,7 +1039,7 @@ const getCampaigns = async (req, res, next) => {
       repliedCount: repliedMap[c.id] || 0,
     }));
 
-    res.status(200).json({ success: true, data: enriched });
+    res.status(200).json({ success: true, data: enriched, ...meta });
   } catch (err) {
     next(err);
   }
@@ -1138,10 +1158,9 @@ const getCampaign = async (req, res, next) => {
         // The approval trail shown on the detail page.
         submittedBy: { select: { id: true, name: true, username: true } },
         reviewedBy: { select: { id: true, name: true, username: true } },
-        recipients: {
-          include: { customer: { select: { id: true, name: true, phone: true, tags: true } } },
-          orderBy: { createdAt: "asc" },
-        },
+        // Recipients come a page at a time from GET /:id/recipients. The wizard,
+        // reopening a draft, asks for just who is in it (?include=recipientIds).
+        ...(req.query.include === "recipientIds" ? { recipients: { select: { customerId: true } } } : {}),
       },
     });
     if (!campaign) return next(new AppError("Campaign not found", 404));
@@ -1160,6 +1179,46 @@ const getCampaign = async (req, res, next) => {
     res.status(200).json({
       success: true,
       data: { ...campaign, deliveredCount: delivered, readCount: read, repliedCount, resends },
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// GET /api/campaigns/:id/recipients?page=&limit=&status=&search= — the detail
+// page's recipient table, a page at a time, with the count per status for its
+// filter chips. status: SENT | FAILED | SKIPPED | PENDING (pending includes
+// SENDING); search: name or phone.
+const RECIPIENT_STATUS_FILTERS = { SENT: ["SENT"], FAILED: ["FAILED"], SKIPPED: ["SKIPPED"], PENDING: ["PENDING", "SENDING"] };
+const getCampaignRecipients = async (req, res, next) => {
+  try {
+    const id = parseInt(req.params.id);
+    const campaign = await prisma.campaign.findFirst({ where: { id, whatsappNumberId: req.numberId, deletedAt: null }, select: { id: true } });
+    if (!campaign) return next(new AppError("Campaign not found", 404));
+    const page = Math.max(1, parseInt(req.query.page) || 1);
+    const limit = Math.min(200, Math.max(1, parseInt(req.query.limit) || 50));
+    const status = RECIPIENT_STATUS_FILTERS[String(req.query.status || "").toUpperCase()] || null;
+    const search = String(req.query.search || "").trim().slice(0, 80);
+    const searchWhere = search ? { customer: { OR: [{ name: { contains: search, mode: "insensitive" } }, { phone: { contains: search.replace(/[\s+]/g, "") } }] } } : {};
+    const where = { campaignId: id, ...searchWhere, ...(status ? { status: { in: status } } : {}) };
+    const [rows, total, byStatus] = await Promise.all([
+      prisma.campaignRecipient.findMany({
+        where,
+        orderBy: { id: "asc" },
+        skip: (page - 1) * limit,
+        take: limit,
+        include: { customer: { select: { id: true, name: true, phone: true, tags: true } } },
+      }),
+      prisma.campaignRecipient.count({ where }),
+      // Counts for the chips: within the search, across every status.
+      prisma.campaignRecipient.groupBy({ by: ["status"], where: { campaignId: id, ...searchWhere }, _count: { _all: true } }),
+    ]);
+    const n = (s) => byStatus.filter((g) => s.includes(g.status)).reduce((a, g) => a + g._count._all, 0);
+    res.status(200).json({
+      success: true,
+      data: rows,
+      pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
+      counts: { ALL: byStatus.reduce((a, g) => a + g._count._all, 0), SENT: n(["SENT"]), FAILED: n(["FAILED"]), SKIPPED: n(["SKIPPED"]), PENDING: n(["PENDING", "SENDING"]) },
     });
   } catch (err) {
     next(err);
@@ -2299,6 +2358,7 @@ module.exports = {
   getActiveCampaignProgress,
   getQuietHours,
   getCampaign,
+  getCampaignRecipients,
   getCampaignNameAvailability,
   createCampaign,
   updateCampaign,

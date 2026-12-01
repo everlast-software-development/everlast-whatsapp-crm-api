@@ -9,6 +9,7 @@ const {
   getActiveCampaignProgress,
   getQuietHours,
   getCampaign,
+  getCampaignRecipients,
   getCampaignNameAvailability,
   getCampaignReplies,
   createCampaign,
@@ -75,6 +76,8 @@ router.use("/flows", require("../flows/flow.routes"));
 
 router.get("/:id", requirePermission("campaign:read"), getCampaign);
 router.get("/:id/replies", requirePermission("campaign:read"), getCampaignReplies);
+// The recipient table, a page at a time (the campaign itself no longer carries them all).
+router.get("/:id/recipients", requirePermission("campaign:read"), getCampaignRecipients);
 // Meta daily messaging limit vs. what this campaign still needs.
 router.get("/:id/capacity", requirePermission("campaign:read"), getCampaignCapacity);
 
