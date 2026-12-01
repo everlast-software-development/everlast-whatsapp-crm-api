@@ -1084,6 +1084,8 @@ model AppointmentReminder {
   // Dok32's "196".clinic_patient_appointment id, and when it starts.
   appointmentId    String    @db.VarChar(40)
   appointmentAt    DateTime
+  // Which reminder: h48 (48 hours before) or h24 (24 hours before).
+  kind             String    @default("h24") @db.VarChar(10)
   customerId       Int
   conversationId   Int?
   messageId        Int?
@@ -1101,7 +1103,7 @@ model AppointmentReminder {
   createdAt        DateTime  @default(now())
   updatedAt        DateTime  @updatedAt
 
-  @@unique([appointmentId, appointmentAt])
+  @@unique([appointmentId, appointmentAt, kind])
   @@index([createdAt])
   @@index([customerId])
   @@index([conversationId])

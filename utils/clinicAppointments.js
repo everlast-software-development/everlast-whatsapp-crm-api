@@ -118,9 +118,15 @@ async function appointmentsOn(date) {
   const links = await crmLinks(rows.map((r) => r.mobile));
   // The appointment reminder sent for each (utils/appointmentReminder.js).
   const reminders = rows.length
-    ? await prisma.appointmentReminder.findMany({ where: { appointmentId: { in: rows.map((r) => r.id) } }, select: { appointmentId: true, appointmentAt: true, status: true, response: true, createdAt: true } })
+    ? await prisma.appointmentReminder.findMany({ where: { appointmentId: { in: rows.map((r) => r.id) } }, select: { appointmentId: true, appointmentAt: true, kind: true, status: true, response: true, createdAt: true }, orderBy: { createdAt: "asc" } })
     : [];
-  const reminderOf = new Map(reminders.map((x) => [`${x.appointmentId}|${x.appointmentAt.getTime()}`, x]));
+  // Two per appointment at most (48h, 24h): the one answered wins, else the latest.
+  const reminderOf = new Map();
+  for (const x of reminders) {
+    const k = `${x.appointmentId}|${x.appointmentAt.getTime()}`;
+    const cur = reminderOf.get(k);
+    if (!cur || !cur.response) reminderOf.set(k, x); // sorted oldest first: later replaces, unless already answered
+  }
 
   const messagedPhones = new Map(); // phone → time of the appointment its message is for
   const appointments = rows.map((r) => {
@@ -155,7 +161,7 @@ async function appointmentsOn(date) {
       whyNot,
       reminder: (() => {
         const x = reminderOf.get(`${r.id}|${Number(r.starttime)}`);
-        return x ? { status: x.status, response: x.response, at: x.createdAt } : null;
+        return x ? { status: x.status, response: x.response, kind: x.kind, at: x.createdAt } : null;
       })(),
       customerId: link?.customerId ?? null,
       conversationId: link?.conversationId ?? null,

@@ -1,14 +1,20 @@
-// The appointment reminder: every day at the set time (Dubai), tomorrow's
-// appointments from Dok32 get the reminder template — those still Unconfirmed
-// or No answer, one per phone (utils/clinicAppointments.js decides who). The
-// patient's Confirm / Reschedule tap comes back through the webhook (handleTap).
+// The appointment reminders: 48 hours (h48) and 24 hours (h24) before each
+// appointment in Dok32, for those still Unconfirmed or No answer, one per
+// phone per day (utils/clinicAppointments.js decides who). Each reminder has
+// its own switch, Utility template and blanks. The patient's Confirm /
+// Reschedule tap comes back through the webhook (handleTap).
+//
+// When: a reminder is due at (start − 48h / 24h). If that moment falls in
+// quiet hours (21:00–09:00), it's sent earlier — the last minute before quiet
+// hours begin. The job looks every 10 minutes; a due reminder can still go up
+// to 6 hours late (a restart), never later. The 24-hour one is skipped when
+// the patient already answered the 48-hour one.
 //
 // Safety:
-//   - at most one reminder per appointment, ever: a row is claimed (SENDING)
-//     before the send, under a unique key — a second run, or a second server,
-//     skips it; a send cut off half-way is never retried (FAILED, not resent);
-//   - "test" mode only sends to appointments whose phone is a staff test phone
-//     (Settings → Campaign safety), so it can be tried on a dummy appointment;
+//   - at most one of each reminder per appointment, ever: a row is claimed
+//     (SENDING) under a unique key before sending — a second run or server
+//     skips it; a send cut off half-way is never retried;
+//   - "test" mode only sends to appointments whose phone is a staff test phone;
 //   - patients who opted out on the line are skipped;
 //   - nothing is written to Dok32.
 // Settings: AppSetting "appointmentReminder" (Automated messages page).
@@ -17,92 +23,116 @@ const prisma = require("../config/prisma");
 const AppError = require("./AppError");
 const numbers = require("./whatsappNumbers");
 const logAudit = require("./audit");
-const { getSetting, saveSetting } = require("./appSettings");
+const { getSetting } = require("./appSettings");
 const { sendWhatsAppMessage } = require("./whatsappClient");
 const { emitToNumber, emitToNumberStaff } = require("./socket");
 const { botReplied, handedToTeam } = require("./followUp");
 const { logError } = require("./errorLog");
 const { groupButtons } = require("./templateValidation");
 const { fillBlanks } = require("./reminderFields");
+const { isQuietHours } = require("./quietHours");
 
 const TZ = "Asia/Dubai";
-const LATEST_SEND = "20:00"; // never start a day's reminders later than this
+const KINDS = { h48: { hours: 48, label: "48 hours before" }, h24: { hours: 24, label: "24 hours before" } };
+const LATE_MS = 6 * 60 * 60 * 1000; // a due reminder still goes this late (after a restart), not later
+const TICK_MS = 10 * 60 * 1000;
 const PAYLOAD_RE = /^reminder:(\d+):(confirm|reschedule)$/;
 
-const conf = () => getSetting("appointmentReminder");
-const todayInClinic = () => new Date().toLocaleDateString("en-CA", { timeZone: TZ });
-const nowHHMM = () => new Date().toLocaleTimeString("en-GB", { timeZone: TZ, hour: "2-digit", minute: "2-digit", hour12: false });
-function tomorrowInClinic() {
-  const d = new Date(`${todayInClinic()}T12:00:00Z`);
-  d.setUTCDate(d.getUTCDate() + 1);
+// The settings, with one saved before there were two reminders read as the 24-hour one.
+function conf() {
+  const s = getSetting("appointmentReminder") || {};
+  if (s.templateId && !s.h24?.templateId) s.h24 = { enabled: !!s.enabled, templateId: s.templateId, blanks: s.blanks || [] };
+  s.h48 = s.h48 || { enabled: false, templateId: null, blanks: [] };
+  s.h24 = s.h24 || { enabled: false, templateId: null, blanks: [] };
+  return s;
+}
+const dayInClinic = (d = new Date()) => d.toLocaleDateString("en-CA", { timeZone: TZ });
+function addDays(day, n) {
+  const d = new Date(`${day}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + n);
   return d.toISOString().slice(0, 10);
 }
+const tomorrowInClinic = () => addDays(dayInClinic(), 1);
 const digitsOf = (phone) => String(phone || "").replace(/\D/g, "");
 const numberedBlanks = (text) => {
   const nums = [...String(text || "").matchAll(/\{\{\s*(\d+)\s*\}\}/g)].map((m) => Number(m[1]));
   return nums.length ? Math.max(...nums) : 0;
 };
 const fillBody = (body, values) => String(body || "").replace(/\{\{\s*(\d+)\s*\}\}/g, (m, n) => values[Number(n) - 1] ?? m);
+const isUtility = (t) => (t.metaCategory ? t.metaCategory === "UTILITY" : ["UTILITY", "GENERAL"].includes(t.category));
 
-// The template and line, checked: approved, on the line's WhatsApp account,
-// and every numbered blank given a meaning.
-async function loadSetup(cfg) {
-  if (!cfg.templateId || !cfg.numberId) throw new AppError("Choose the line and the template first", 400);
-  const [template, number] = await Promise.all([
-    prisma.template.findUnique({ where: { id: cfg.templateId } }),
-    numbers.getById(cfg.numberId),
-  ]);
+/** When reminder `kind` for an appointment starting at `start` is due (quiet hours moved earlier). */
+function dueAt(start, kind) {
+  let due = new Date(new Date(start).getTime() - KINDS[kind].hours * 60 * 60 * 1000);
+  // Step back to the last minute before quiet hours (at most a day).
+  for (let i = 0; i < 24 * 4 && isQuietHours(due); i++) due = new Date(due.getTime() - 15 * 60 * 1000);
+  return due;
+}
+
+// The template and line for `kind`, checked: approved, Utility, on the line's
+// WhatsApp account, every numbered blank given a meaning.
+async function loadSetup(cfg, kind) {
+  const k = cfg[kind];
+  if (!k?.templateId || !cfg.numberId) throw new AppError(`Choose the line and the template for "${KINDS[kind].label}" first`, 400);
+  const [template, number] = await Promise.all([prisma.template.findUnique({ where: { id: k.templateId } }), numbers.getById(cfg.numberId)]);
   if (!number) throw new AppError("That WhatsApp line no longer exists", 400);
   if (!template || !template.isActive) throw new AppError("The reminder template no longer exists", 400);
   if (template.approvalStatus !== "APPROVED" || !template.metaTemplateName) throw new AppError(`"${template.name}" isn't approved by Meta (yet)`, 400);
+  if (!isUtility(template)) throw new AppError(`"${template.name}" isn't a Utility template: reminders must be Utility`, 400);
   numbers.assertTemplateUsable(template, number);
   const need = numberedBlanks(template.body);
-  if (cfg.blanks.length < need) throw new AppError(`Say what fills each blank: the template has ${need}, ${cfg.blanks.length} are set`, 400);
+  if ((k.blanks || []).length < need) throw new AppError(`Say what fills each blank of "${template.name}": it has ${need}, ${(k.blanks || []).length} are set`, 400);
   return { template, number };
 }
 
-// Who'd get tomorrow's reminder (or `date`'s): the appointments, their values,
-// and who is left out and why. No sending.
-async function plan(date, cfg = conf()) {
+// Who'd get reminder `kind` for the appointments on `date`, when, and who is
+// left out and why. No sending.
+async function plan(date, kind, cfg = conf()) {
   const { appointmentsOn } = require("./clinicAppointments");
   const day = await appointmentsOn(date);
   const testPhones = new Set((getSetting("testPhones")?.phones || []).map(digitsOf));
   const ids = day.appointments.map((a) => a.id);
   const existing = ids.length
-    ? await prisma.appointmentReminder.findMany({ where: { appointmentId: { in: ids } }, select: { appointmentId: true, appointmentAt: true, status: true } })
+    ? await prisma.appointmentReminder.findMany({ where: { appointmentId: { in: ids } }, select: { appointmentId: true, appointmentAt: true, kind: true, status: true, response: true } })
     : [];
-  const done = new Map(existing.map((r) => [`${r.appointmentId}|${r.appointmentAt.toISOString()}`, r.status]));
+  const key = (a) => `${a.id}|${new Date(a.startsAt).toISOString()}`;
+  const mine = new Map(existing.filter((r) => r.kind === kind).map((r) => [`${r.appointmentId}|${r.appointmentAt.toISOString()}`, r.status]));
+  const answered = new Set(existing.filter((r) => r.response).map((r) => `${r.appointmentId}|${r.appointmentAt.toISOString()}`));
   const rows = day.appointments.map((a) => {
     let skip = a.willBeSent ? null : a.whyNot;
     if (!skip && cfg.mode === "test" && !testPhones.has(digitsOf(a.phone))) skip = "Test mode: not a staff test phone";
-    const prev = done.get(`${a.id}|${new Date(a.startsAt).toISOString()}`);
-    // Already reminded wins over every other reason: it's the one a person can't override.
-    if (prev) skip = `Reminder already ${prev.toLowerCase()}`;
-    return { appointment: a, values: cfg.blanks.length ? fillBlanks(cfg.blanks, a) : [], send: !skip, skip, already: prev || null };
+    if (!skip && answered.has(key(a))) skip = "Already answered an earlier reminder";
+    const already = mine.get(key(a)) || null;
+    if (already) skip = `Reminder already ${already.toLowerCase()}`; // the one reason a person can't override
+    return { appointment: a, values: (cfg[kind].blanks || []).length ? fillBlanks(cfg[kind].blanks, a) : [], send: !skip, skip, already, dueAt: dueAt(a.startsAt, kind) };
   });
-  return { date, mode: cfg.mode, rows, toSend: rows.filter((r) => r.send).length };
+  return { date, kind, mode: cfg.mode, rows, toSend: rows.filter((r) => r.send).length };
 }
 
 /**
- * Send the reminders for `date` (default tomorrow). Returns the counts.
- * @param opts.trigger "schedule" | "manual" | "single" (for the audit log)
- * @param opts.appointmentId  only this appointment — picked by a person to
- *   test on one row: sent whatever its Dok32 status or the test mode, but
- *   still never twice, never without a phone, never to an opted-out patient.
+ * Send reminder `kind` for the given plan rows. Returns the counts.
+ * @param opts.appointmentId  only this appointment — a person testing on one
+ *   row: sent whatever its Dok32 status or the test mode, but still never
+ *   twice, never without a phone, never to an opted-out patient.
+ * @param opts.due  the scheduled path: only rows whose time has come.
  */
-async function run({ date = tomorrowInClinic(), trigger = "schedule", actor = null, appointmentId = null } = {}) {
+async function run({ date = tomorrowInClinic(), kind = "h24", trigger = "schedule", actor = null, appointmentId = null, due = false, now = new Date() } = {}) {
+  if (!KINDS[kind]) throw new AppError("Unknown reminder", 400);
   const cfg = conf();
-  const { template, number } = await loadSetup(cfg);
+  const { template, number } = await loadSetup(cfg, kind);
   const credentials = await numbers.getCredentials(number.id);
-  const p = await plan(date, cfg);
+  const p = await plan(date, kind, cfg);
   if (appointmentId) {
     const row = p.rows.find((r) => r.appointment.id === String(appointmentId));
     if (!row) throw new AppError("That appointment isn't on this day", 404);
     if (!row.appointment.phone) throw new AppError("That appointment has no phone number", 400);
-    if (row.already) throw new AppError(`This appointment's reminder was already ${row.already.toLowerCase()}: each appointment gets one at most`, 409);
+    if (row.already) throw new AppError(`This appointment's "${KINDS[kind].label}" reminder was already ${row.already.toLowerCase()}: each appointment gets one at most`, 409);
     p.rows = [{ ...row, send: true, skip: null }];
+  } else if (due) {
+    // Only what's due now: its moment has come, it isn't more than LATE_MS late, the appointment is still ahead.
+    p.rows = p.rows.filter((r) => r.send && r.dueAt <= now && now - r.dueAt <= LATE_MS && new Date(r.appointment.startsAt) > now);
   }
-  const result = { date, mode: appointmentId ? "single" : cfg.mode, sent: 0, failed: 0, skipped: 0, considered: p.rows.length };
+  const result = { date, kind, mode: appointmentId ? "single" : cfg.mode, sent: 0, failed: 0, skipped: 0, considered: p.rows.length };
 
   // Quick replies in the order Meta approved them: 1st = Confirm, 2nd = Reschedule.
   const ordered = groupButtons(Array.isArray(template.buttons) ? template.buttons : []);
@@ -118,15 +148,15 @@ async function run({ date = tomorrowInClinic(), trigger = "schedule", actor = nu
       if (!customer) customer = await prisma.customer.create({ data: { phone, name: a.name || null } });
       const optedOut = customer.optedOut || (await prisma.customerOptOut.count({ where: { customerId: customer.id, whatsappNumberId: number.id } })) > 0;
 
-      // Claim it: the unique key lets exactly one run send this appointment's reminder.
+      // Claim it: the unique key lets exactly one run send this reminder.
       let reminder;
       try {
         reminder = await prisma.appointmentReminder.create({
           data: {
-            appointmentId: a.id, appointmentAt, customerId: customer.id, whatsappNumberId: number.id, phone,
+            appointmentId: a.id, appointmentAt, kind, customerId: customer.id, whatsappNumberId: number.id, phone,
             status: optedOut ? "SKIPPED" : "SENDING", error: optedOut ? "Opted out on this line" : null,
             details: { name: a.name, treatment: a.session, date: a.date, time: a.time, provider: a.provider, dok32Status: a.status, values: row.values },
-            test: cfg.mode === "test",
+            test: !appointmentId && cfg.mode === "test",
           },
         });
       } catch (err) {
@@ -141,9 +171,9 @@ async function run({ date = tomorrowInClinic(), trigger = "schedule", actor = nu
         create: { customerId: customer.id, whatsappNumberId: number.id },
       });
       const body = fillBody(template.body, row.values);
-      const buttonParams = qrIndexes.slice(0, 2).map((index, k) => ({
+      const buttonParams = qrIndexes.slice(0, 2).map((index, i) => ({
         type: "button", sub_type: "quick_reply", index: String(index),
-        parameters: [{ type: "payload", payload: `reminder:${reminder.id}:${k === 0 ? "confirm" : "reschedule"}` }],
+        parameters: [{ type: "payload", payload: `reminder:${reminder.id}:${i === 0 ? "confirm" : "reschedule"}` }],
       }));
       const content = JSON.stringify({ headerType: template.headerType, header: template.header || undefined, headerMediaUrl: template.headerMediaUrl || undefined, body, footer: template.footer || undefined, buttons: ordered.length ? ordered : undefined });
       let message = await prisma.message.create({
@@ -171,42 +201,50 @@ async function run({ date = tomorrowInClinic(), trigger = "schedule", actor = nu
       emitToNumber(number.id, "conversation.updated", { conversationId: conversation.id });
       await new Promise((r) => setTimeout(r, 250)); // gentle on Meta
     } catch (err) {
-      console.error(`[Reminder] appointment ${a.id} failed:`, err.message);
+      console.error(`[Reminder] appointment ${a.id} (${kind}) failed:`, err.message);
       result.failed++;
     }
   }
 
-  logAudit({ action: "appointment_reminder.run", actor, targetType: "automation", targetId: 0, details: { trigger, ...result } });
+  if (result.considered || trigger !== "schedule") {
+    logAudit({ action: "appointment_reminder.run", actor, targetType: "automation", targetId: 0, details: { trigger, ...result } });
+  }
   return result;
 }
 
-// ── The daily job ──
+// ── The job: every 10 minutes, what's due for each switched-on reminder ──
 let running = false;
 let lastErrorAt = 0;
-async function tick() {
+async function tick(now = new Date()) {
   const cfg = conf();
-  if (!cfg.enabled || running) return;
-  const today = todayInClinic();
-  const now = nowHHMM();
-  if (cfg.lastRunDay === today || now < cfg.sendAt || now > LATEST_SEND) return;
+  const kinds = Object.keys(KINDS).filter((k) => cfg[k]?.enabled);
+  if (!kinds.length || running || isQuietHours(now)) return [];
   running = true;
+  const results = [];
   try {
-    const result = await run({ trigger: "schedule" });
-    await saveSetting("appointmentReminder", { lastRunDay: today }, null);
-    console.log("[Reminder] daily run:", JSON.stringify(result));
+    // Appointments up to ~3 days ahead cover a 48-hour reminder moved before quiet hours.
+    const today = dayInClinic(now);
+    for (const kind of kinds) {
+      for (const date of [0, 1, 2, 3].map((n) => addDays(today, n))) {
+        const r = await run({ date, kind, due: true, now, trigger: "schedule" });
+        if (r.considered) results.push(r);
+      }
+    }
+    if (results.length) console.log("[Reminder]", JSON.stringify(results));
   } catch (err) {
-    // Dok32 down, template unapproved…: try again next minute; say so once an hour.
+    // Dok32 down, template unapproved…: next round tries again; say so once an hour.
     if (Date.now() - lastErrorAt > 60 * 60 * 1000) {
       lastErrorAt = Date.now();
-      console.error("[Reminder] daily run failed:", err.message);
+      console.error("[Reminder] run failed:", err.message);
       logError({ source: "reminder", message: `The appointment reminders couldn't go out: ${err.message}`, error: err });
     }
   } finally {
     running = false;
   }
+  return results;
 }
 function startReminderJob() {
-  setInterval(() => tick().catch(() => {}), 60 * 1000).unref?.();
+  setInterval(() => tick().catch(() => {}), TICK_MS).unref?.();
 }
 
 // ── The patient's tap ──
@@ -261,8 +299,8 @@ async function handleTap({ number, conversation, customer, buttonPayload }) {
     }
   }
   emitToNumber(number.id, "conversation.updated", { conversationId: conversation.id });
-  logAudit({ action: "appointment_reminder.answered", actor: null, targetType: "conversation", targetId: conversation.id, details: { reminderId: reminder.id, appointmentId: reminder.appointmentId, response: action } });
+  logAudit({ action: "appointment_reminder.answered", actor: null, targetType: "conversation", targetId: conversation.id, details: { reminderId: reminder.id, appointmentId: reminder.appointmentId, kind: reminder.kind, response: action } });
   return true;
 }
 
-module.exports = { run, plan, tick, startReminderJob, handleTap, loadSetup, numberedBlanks, fillBody, tomorrowInClinic, todayInClinic };
+module.exports = { KINDS, run, plan, tick, dueAt, startReminderJob, handleTap, loadSetup, numberedBlanks, fillBody, isUtility, tomorrowInClinic, conf };
