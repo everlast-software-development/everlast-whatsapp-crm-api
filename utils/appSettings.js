@@ -256,7 +256,12 @@ const SETTINGS = {
       if (v.phones.length > 20) throw new AppError("At most 20 test numbers", 400);
       const phones = [];
       for (const raw of v.phones) {
-        const parsed = parsePhoneNumberFromString(String(raw || "").trim(), "AE");
+        const text = String(raw || "").trim();
+        // Saved numbers come back as digits without "+" (201127869798): read
+        // as UAE they look broken, so digits that don't make a UAE number are
+        // tried as an international one. Local UAE numbers (050…) still work.
+        let parsed = parsePhoneNumberFromString(text, "AE");
+        if ((!parsed || !parsed.isValid()) && /^\d{8,15}$/.test(text)) parsed = parsePhoneNumberFromString(`+${text}`);
         if (!parsed || !parsed.isValid()) {
           throw new AppError(`"${String(raw).slice(0, 30)}" isn't a valid phone number. Include the country code, e.g. +971 50 123 4567.`, 400);
         }
