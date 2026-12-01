@@ -33,7 +33,7 @@ const STATUS_GROUP = {
 // Who the confirmation message goes to: not confirmed yet.
 const ASK_STATUSES = new Set([31, 60]);
 
-const SQL = `
+const SELECT_FROM = `
   SELECT
     a.id::text AS id,
     a.starttime::text AS starttime,
@@ -53,7 +53,8 @@ const SQL = `
   LEFT JOIN {schema}.member m ON m.id = a.dentistid
   LEFT JOIN {schema}.reference_value cat ON cat.id = a.categoryid
   LEFT JOIN {schema}.reference_value st ON st.id = a.statusid
-  LEFT JOIN {schema}.dental_point dp ON dp.id = a.dentalpointid
+  LEFT JOIN {schema}.dental_point dp ON dp.id = a.dentalpointid`;
+const SQL = `${SELECT_FROM}
   WHERE a.starttime >= (extract(epoch FROM ($1::date)::timestamp AT TIME ZONE '${TZ}') * 1000)::bigint
     AND a.starttime <  (extract(epoch FROM ($1::date + 1)::timestamp AT TIME ZONE '${TZ}') * 1000)::bigint
     AND a.deleted IS NOT TRUE
@@ -115,10 +116,33 @@ async function crmLinks(phones) {
  */
 async function appointmentsOn(date) {
   const rows = await dok32.query(SQL, [date]);
+  const appointments = await shape(rows, { forDay: true });
+  const byGroup = {};
+  for (const a of appointments) byGroup[a.statusGroup] = (byGroup[a.statusGroup] || 0) + 1;
+  return {
+    date,
+    timezone: TZ,
+    fetchedAt: new Date().toISOString(),
+    appointments,
+    summary: {
+      appointments: appointments.length,
+      patients: new Set(appointments.map((a) => a.phone || a.id)).size,
+      messages: appointments.filter((a) => a.willBeSent).length,
+      byGroup,
+    },
+  };
+}
+
+// Dok32 rows → what the Appointments page shows. forDay: work out who the
+// confirmation message would go to (one day's view); a search doesn't.
+async function shape(rows, { forDay }) {
   const links = await crmLinks(rows.map((r) => r.mobile));
-  // The appointment reminder sent for each (utils/appointmentReminder.js).
+  // The appointment reminder sent for each (utils/appointmentReminder.js). Only
+  // a detail: if it can't be read, the appointments still show.
   const reminders = rows.length
-    ? await prisma.appointmentReminder.findMany({ where: { appointmentId: { in: rows.map((r) => r.id) } }, select: { appointmentId: true, appointmentAt: true, kind: true, status: true, response: true, createdAt: true }, orderBy: { createdAt: "asc" } })
+    ? await prisma.appointmentReminder
+        .findMany({ where: { appointmentId: { in: rows.map((r) => r.id) } }, select: { appointmentId: true, appointmentAt: true, kind: true, status: true, response: true, createdAt: true }, orderBy: { createdAt: "asc" } })
+        .catch((err) => { console.warn("[Appointments] reminders not read:", err.message.split("\n").pop()); return []; })
     : [];
   // Two per appointment at most (48h, 24h): the one answered wins, else the latest.
   const reminderOf = new Map();
@@ -133,11 +157,12 @@ async function appointmentsOn(date) {
     const minutes = Math.round((Number(r.endtime) - Number(r.starttime)) / 60000);
     const group = STATUS_GROUP[r.status_id] || "other";
     let whyNot = null;
-    if (!r.mobile) whyNot = "No phone number";
+    if (!forDay) whyNot = null;
+    else if (!r.mobile) whyNot = "No phone number";
     else if (/public point/i.test(r.provider || "") && minutes <= 5) whyNot = "5-minute placeholder";
     else if (!ASK_STATUSES.has(r.status_id)) whyNot = group === "cancelled" ? "Cancelled or missed" : `Already ${r.status}`;
     else if (messagedPhones.has(r.mobile)) whyNot = `Same phone already gets the ${messagedPhones.get(r.mobile)} one`;
-    if (!whyNot) messagedPhones.set(r.mobile, timeOf(r.starttime));
+    if (forDay && !whyNot) messagedPhones.set(r.mobile, timeOf(r.starttime));
 
     const link = links.get(r.mobile) || null;
     return {
@@ -157,7 +182,7 @@ async function appointmentsOn(date) {
       statusId: r.status_id,
       status: r.status || "Unknown",
       statusGroup: group,
-      willBeSent: !whyNot,
+      willBeSent: forDay ? !whyNot : false,
       whyNot,
       reminder: (() => {
         const x = reminderOf.get(`${r.id}|${Number(r.starttime)}`);
@@ -167,21 +192,60 @@ async function appointmentsOn(date) {
       conversationId: link?.conversationId ?? null,
     };
   });
-
-  const byGroup = {};
-  for (const a of appointments) byGroup[a.statusGroup] = (byGroup[a.statusGroup] || 0) + 1;
-  return {
-    date,
-    timezone: TZ,
-    fetchedAt: new Date().toISOString(),
-    appointments,
-    summary: {
-      appointments: appointments.length,
-      patients: new Set(appointments.map((a) => a.phone || a.id)).size,
-      messages: appointments.filter((a) => a.willBeSent).length,
-      byGroup,
-    },
-  };
+  return appointments;
 }
 
-module.exports = { appointmentsOn, todayInClinic, cleanName, providerInMessage };
+/**
+ * One person's appointments across all dates (newest first): patients whose
+ * name holds every word of `q`, or whose phone ends like it (the last 9
+ * digits, so 050…, 971… and +971 … all match). Patients first, then only their
+ * appointments — never a scan of every appointment.
+ * @returns { q, patients: [{ name, phone, customerId, conversationId, appointments }], truncated }
+ */
+const MAX_PATIENTS = 30;
+const MAX_APPOINTMENTS = 300;
+async function searchAppointments(q) {
+  const text = String(q || "").trim().slice(0, 80);
+  const digits = text.replace(/\D/g, "");
+  const byPhone = digits.length >= 6;
+  const words = byPhone ? [] : text.split(/\s+/).filter((w) => w.length >= 2).slice(0, 4);
+  if (!byPhone && (!words.length || text.replace(/\s/g, "").length < 3)) {
+    const err = new Error("Type at least 3 letters of a name, or 6 digits of a phone number");
+    err.statusCode = 400;
+    throw err;
+  }
+  const params = byPhone ? [`%${digits.slice(-9)}`] : words.map((w) => `%${w}%`);
+  const match = (alias) =>
+    byPhone
+      ? `${alias}.mobilephonenumberclear LIKE $1`
+      : words.map((_, i) => `concat_ws(' ', ${alias}.firstname, ${alias}.lastname) ILIKE $${i + 1}`).join(" AND ");
+  const [files, temps] = await Promise.all([
+    dok32.query(`SELECT key FROM {schema}.private_patient p WHERE ${match("p")} LIMIT ${MAX_PATIENTS}`, params),
+    dok32.query(`SELECT id FROM {schema}.company_temp_patient t WHERE ${match("t")} LIMIT ${MAX_PATIENTS}`, params),
+  ]);
+  const keys = files.map((x) => x.key);
+  const tempIds = temps.map((x) => String(x.id));
+  if (!keys.length && !tempIds.length) return { q: text, patients: [], truncated: false };
+
+  const rows = await dok32.query(
+    `${SELECT_FROM}
+    WHERE a.deleted IS NOT TRUE
+      AND a.categoryid IS DISTINCT FROM ${BREAK_CATEGORY}
+      AND (a.patientkey = ANY($1::varchar[]) OR a.companytemppatientid = ANY($2::bigint[]))
+    ORDER BY a.starttime DESC
+    LIMIT ${MAX_APPOINTMENTS + 1}`,
+    [keys, tempIds],
+  );
+  const truncated = rows.length > MAX_APPOINTMENTS;
+  const appointments = await shape(rows.slice(0, MAX_APPOINTMENTS), { forDay: false });
+  // Grouped by person (phone, else name), most recent appointment first.
+  const people = new Map();
+  for (const a of appointments) {
+    const k = a.phone || a.name;
+    if (!people.has(k)) people.set(k, { name: a.name, phone: a.phone, customerId: a.customerId, conversationId: a.conversationId, appointments: [] });
+    people.get(k).appointments.push(a);
+  }
+  return { q: text, patients: [...people.values()], truncated };
+}
+
+module.exports = { appointmentsOn, searchAppointments, todayInClinic, cleanName, providerInMessage };
