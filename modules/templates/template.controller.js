@@ -135,7 +135,7 @@ const getTemplates = async (req, res, next) => {
     // The appointment reminders' templates fill their numbered blanks
     // themselves (Automated messages), so those don't need setting up.
     const rem = require("../../utils/appointmentReminder").conf();
-    const usedByOf = (id) => [rem.h48?.templateId === id && "Reminder 48h", rem.h24?.templateId === id && "Reminder 24h"].filter(Boolean).join(" · ") || null;
+    const usedByOf = (id) => (rem.templateId === id ? "Appointment reminder" : null);
     res.status(200).json({
       success: true,
       // fillIns: blanks the agent types when sending (date, time…).

@@ -174,30 +174,34 @@ const SETTINGS = {
   },
 
   // The appointment reminders (Automated messages; utils/appointmentReminder.js):
-  // h48 goes 48 hours before the appointment, h24 24 hours before — each with
-  // its own switch, Utility template and blanks (blanks[i] = what fills the
-  // template's {{i+1}}, see utils/reminderFields.js). Shared: mode "test" (only
-  // appointments whose phone is a staff test phone) or "live" (every patient),
-  // the line, and the replies to Confirm / Reschedule.
+  // ONE Utility template and its blanks (blanks[i] = what fills {{i+1}}, see
+  // utils/reminderFields.js), sent twice — h48 (48 hours before the
+  // appointment) and h24 (24 hours before), each with its own switch; only
+  // the timing differs. Shared too: mode "test" (only appointments whose phone
+  // is a staff test phone) or "live" (every patient), the line, and the replies
+  // to Confirm / Reschedule.
   appointmentReminder: {
     defaults: {
-      mode: "test", numberId: null,
-      h48: { enabled: false, templateId: null, blanks: [] },
-      h24: { enabled: false, templateId: null, blanks: [] },
+      mode: "test", numberId: null, templateId: null, blanks: [],
+      h48: { enabled: false },
+      h24: { enabled: false },
       confirmReply: "Thank you, your appointment is confirmed. See you soon! ✅\nشكراً، تم تأكيد موعدك. نراك قريباً! ✅",
       rescheduleReply: "Thank you. A member of our team will contact you shortly to find a new time.\nشكراً لك. سيتواصل معك أحد أفراد فريقنا قريباً لتحديد موعد جديد.",
     },
     normalise(v, prev = {}) {
       if (!v || typeof v !== "object") throw new AppError("Reminder settings must be an object", 400);
       const d = SETTINGS.appointmentReminder.defaults;
-      // A setting saved before there were two reminders: its template is the 24-hour one.
-      const legacy = prev && prev.templateId !== undefined && !prev.h24
-        ? { h24: { enabled: false, templateId: prev.templateId ?? null, blanks: Array.isArray(prev.blanks) ? prev.blanks : [] } }
-        : {};
+      // Saved when each reminder had its own template: the 24-hour one's (else the 48-hour one's) becomes the shared one.
+      const legacyFrom = [prev?.h24, prev?.h48].find((k) => k && k.templateId);
       const out = {
-        mode: prev.mode ?? d.mode, numberId: prev.numberId ?? d.numberId,
-        h48: { ...d.h48, ...(prev.h48 || {}) }, h24: { ...d.h24, ...(prev.h24 || {}), ...(legacy.h24 || {}) },
-        confirmReply: prev.confirmReply ?? d.confirmReply, rescheduleReply: prev.rescheduleReply ?? d.rescheduleReply,
+        mode: prev.mode ?? d.mode,
+        numberId: prev.numberId ?? d.numberId,
+        templateId: prev.templateId ?? legacyFrom?.templateId ?? null,
+        blanks: Array.isArray(prev.blanks) && prev.blanks.length ? prev.blanks : legacyFrom?.blanks || [],
+        h48: { enabled: prev.h48?.enabled === true },
+        h24: { enabled: prev.h24?.enabled === true },
+        confirmReply: prev.confirmReply ?? d.confirmReply,
+        rescheduleReply: prev.rescheduleReply ?? d.rescheduleReply,
       };
       if (v.mode !== undefined) {
         if (!["test", "live"].includes(v.mode)) throw new AppError('mode must be "test" or "live"', 400);
@@ -208,26 +212,26 @@ const SETTINGS = {
         if (id !== null && !Number.isInteger(id)) throw new AppError("Choose a WhatsApp line", 400);
         out.numberId = id;
       }
+      if (v.templateId !== undefined) {
+        const id = v.templateId === null || v.templateId === "" ? null : Number(v.templateId);
+        if (id !== null && !Number.isInteger(id)) throw new AppError("Choose a template", 400);
+        out.templateId = id;
+      }
       const { REMINDER_FIELD_KEYS } = require("./reminderFields");
+      if (v.blanks !== undefined) {
+        if (!Array.isArray(v.blanks) || v.blanks.length > 20 || v.blanks.some((x) => !REMINDER_FIELD_KEYS.includes(x))) {
+          throw new AppError("Each blank must be one of: " + REMINDER_FIELD_KEYS.join(", "), 400);
+        }
+        out.blanks = v.blanks;
+      }
       for (const kind of ["h48", "h24"]) {
         const k = v[kind];
         if (k === undefined) continue;
         if (!k || typeof k !== "object") throw new AppError(`${kind} must be an object`, 400);
         if (k.enabled !== undefined) out[kind].enabled = k.enabled === true;
-        if (k.templateId !== undefined) {
-          const id = k.templateId === null || k.templateId === "" ? null : Number(k.templateId);
-          if (id !== null && !Number.isInteger(id)) throw new AppError("Choose a template", 400);
-          out[kind].templateId = id;
-        }
-        if (k.blanks !== undefined) {
-          if (!Array.isArray(k.blanks) || k.blanks.length > 20 || k.blanks.some((x) => !REMINDER_FIELD_KEYS.includes(x))) {
-            throw new AppError("Each blank must be one of: " + REMINDER_FIELD_KEYS.join(", "), 400);
-          }
-          out[kind].blanks = k.blanks;
-        }
-        if (out[kind].enabled && (!out[kind].templateId || !out.numberId)) {
-          throw new AppError("Choose the line and the template before switching a reminder on", 400);
-        }
+      }
+      if ((out.h48.enabled || out.h24.enabled) && (!out.templateId || !out.numberId)) {
+        throw new AppError("Choose the line and the template before switching a reminder on", 400);
       }
       for (const k of ["confirmReply", "rescheduleReply"]) {
         if (v[k] !== undefined) {

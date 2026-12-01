@@ -38,12 +38,20 @@ const LATE_MS = 6 * 60 * 60 * 1000; // a due reminder still goes this late (afte
 const TICK_MS = 10 * 60 * 1000;
 const PAYLOAD_RE = /^reminder:(\d+):(confirm|reschedule)$/;
 
-// The settings, with one saved before there were two reminders read as the 24-hour one.
+// The settings: one template and its blanks for both reminders (each saved
+// before that had its own: the 24-hour one's, else the 48-hour one's, is used).
 function conf() {
-  const s = getSetting("appointmentReminder") || {};
-  if (s.templateId && !s.h24?.templateId) s.h24 = { enabled: !!s.enabled, templateId: s.templateId, blanks: s.blanks || [] };
-  s.h48 = s.h48 || { enabled: false, templateId: null, blanks: [] };
-  s.h24 = s.h24 || { enabled: false, templateId: null, blanks: [] };
+  const s = { ...(getSetting("appointmentReminder") || {}) };
+  if (!s.templateId) {
+    const legacy = [s.h24, s.h48].find((k) => k && k.templateId);
+    if (legacy) {
+      s.templateId = legacy.templateId;
+      if (!(s.blanks || []).length) s.blanks = legacy.blanks || [];
+    }
+  }
+  s.blanks = s.blanks || [];
+  s.h48 = { enabled: s.h48?.enabled === true };
+  s.h24 = { enabled: s.h24?.enabled === true };
   return s;
 }
 const dayInClinic = (d = new Date()) => d.toLocaleDateString("en-CA", { timeZone: TZ });
@@ -72,16 +80,15 @@ function dueAt(start, kind) {
 // The template and line for `kind`, checked: approved, Utility, on the line's
 // WhatsApp account, every numbered blank given a meaning.
 async function loadSetup(cfg, kind) {
-  const k = cfg[kind];
-  if (!k?.templateId || !cfg.numberId) throw new AppError(`Choose the line and the template for "${KINDS[kind].label}" first`, 400);
-  const [template, number] = await Promise.all([prisma.template.findUnique({ where: { id: k.templateId } }), numbers.getById(cfg.numberId)]);
+  if (!cfg.templateId || !cfg.numberId) throw new AppError(`Choose the line and the reminder template first (needed for "${KINDS[kind].label}")`, 400);
+  const [template, number] = await Promise.all([prisma.template.findUnique({ where: { id: cfg.templateId } }), numbers.getById(cfg.numberId)]);
   if (!number) throw new AppError("That WhatsApp line no longer exists", 400);
   if (!template || !template.isActive) throw new AppError("The reminder template no longer exists", 400);
   if (template.approvalStatus !== "APPROVED" || !template.metaTemplateName) throw new AppError(`"${template.name}" isn't approved by Meta (yet)`, 400);
   if (!isUtility(template)) throw new AppError(`"${template.name}" isn't a Utility template: reminders must be Utility`, 400);
   numbers.assertTemplateUsable(template, number);
   const need = numberedBlanks(template.body);
-  if ((k.blanks || []).length < need) throw new AppError(`Say what fills each blank of "${template.name}": it has ${need}, ${(k.blanks || []).length} are set`, 400);
+  if (cfg.blanks.length < need) throw new AppError(`Say what fills each blank of "${template.name}": it has ${need}, ${cfg.blanks.length} are set`, 400);
   return { template, number };
 }
 
@@ -104,7 +111,7 @@ async function plan(date, kind, cfg = conf()) {
     if (!skip && answered.has(key(a))) skip = "Already answered an earlier reminder";
     const already = mine.get(key(a)) || null;
     if (already) skip = `Reminder already ${already.toLowerCase()}`; // the one reason a person can't override
-    return { appointment: a, values: (cfg[kind].blanks || []).length ? fillBlanks(cfg[kind].blanks, a) : [], send: !skip, skip, already, dueAt: dueAt(a.startsAt, kind) };
+    return { appointment: a, values: cfg.blanks.length ? fillBlanks(cfg.blanks, a) : [], send: !skip, skip, already, dueAt: dueAt(a.startsAt, kind) };
   });
   return { date, kind, mode: cfg.mode, rows, toSend: rows.filter((r) => r.send).length };
 }
@@ -285,6 +292,17 @@ async function handleTap({ number, conversation, customer, buttonPayload }) {
   const what = [d.treatment, d.date && `on ${d.date}`, d.time && `at ${d.time}`].filter(Boolean).join(" ");
   if (action === "CONFIRMED") {
     await botReplied(conversation.id); // answered: nobody needs to reply
+    // Dok32 shows it too: status "Confirmed - W" (utils/dok32.js confirmByPatient).
+    let dok32Result;
+    try {
+      dok32Result = await require("./dok32").confirmByPatient(reminder.appointmentId, reminder.appointmentAt);
+    } catch (err) {
+      dok32Result = { changed: false, reason: `couldn't reach Dok32: ${err.message}` };
+      logError({ source: "reminder", message: `A patient confirmed on WhatsApp, but Dok32 couldn't be updated (appointment ${reminder.appointmentId}): ${err.message}`, error: err });
+    }
+    await prisma.appointmentReminder
+      .update({ where: { id: reminder.id }, data: { details: { ...(reminder.details || {}), dok32: { ...dok32Result, at: new Date().toISOString() } } } })
+      .catch(() => {});
   } else {
     // A person must find a new time: waiting, a note, and an agent.
     await handedToTeam(conversation.id);
