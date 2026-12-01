@@ -24,7 +24,6 @@ const ALL_PERMISSIONS = [
   "conversation:write",
   "conversation:assign",
   "message:send",
-  "message:delete_own",
   // Contacts
   "contact:read",
   "contact:write",
@@ -150,7 +149,7 @@ const ROLE_PERMISSIONS = {
   // read-only campaign results and stats. Settings stay ADMIN-only.
   SUPERVISOR: [
     "conversation:read", "conversation:write", "conversation:assign",
-    "message:send", "message:delete_own",
+    "message:send",
     "contact:read", "contact:write",
     "list:read",
     "segment:read",
@@ -180,7 +179,7 @@ const ROLE_PERMISSIONS = {
 
   AGENT: [
     "conversation:read", "conversation:write", "conversation:assign",
-    "message:send", "message:delete_own",
+    "message:send",
     // Kept per product decision: an agent on the phone needs to add a walk-in
     // or fix a wrong number. Imports and bulk delete are not granted.
     "contact:read", "contact:write",
