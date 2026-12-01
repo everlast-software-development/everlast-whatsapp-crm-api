@@ -5,3 +5,6 @@ config.env
 
 # Railway variables (filled in with real values)
 railway.env
+
+# cloudflared, downloaded at build on Railway (scripts/fetch-cloudflared.js)
+/bin/

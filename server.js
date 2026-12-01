@@ -40,6 +40,8 @@ connectDB().then(async () => {
     require("./utils/autoAssign").startBacklogSharing();
     // The daily appointment reminder (Automated messages; off until switched on).
     require("./utils/appointmentReminder").startReminderJob();
+    // The road to Dok32 on Railway (Cloudflare service token; no-op elsewhere).
+    require("./utils/dok32Tunnel").startDok32Tunnel();
     // Messages the online store sends first: settle interrupted sends, retry delivery reports.
     require("./utils/storeEvents").startStoreJobs();
     // The first website drafts, made once (Templates → Website).
