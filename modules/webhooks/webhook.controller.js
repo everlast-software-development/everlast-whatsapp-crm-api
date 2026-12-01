@@ -137,6 +137,13 @@ const extractFromPayload = (body) => {
     (rawType === "sticker" ? "[sticker]" : null) ||
     (rawType === "location" ? locationText(msg.location) : null) ||
     (rawType === "contacts" ? contactsText(msg.contacts) : null) ||
+    // The patient edited or deleted one of their messages. A Cloud API number
+    // gets an edit as "unsupported" (unsupported.type "edit") with no new
+    // wording; a number shared with the WhatsApp Business app gets "edit"
+    // (with it) and "revoke". Shown as a note in the chat (see NOTICE below).
+    (rawType === "unsupported" && msg.unsupported?.type ? `[unsupported: ${msg.unsupported.type}]` : null) ||
+    (rawType === "edit" ? (msg.edit?.message?.text?.body ? `✏️ Edited: ${msg.edit.message.text.body}` : "[unsupported: edit]") : null) ||
+    (rawType === "revoke" ? "[unsupported: revoke]" : null) ||
     // Diagnostic placeholder: if we couldn't map the type AND there's no media
     // to download, record what the type actually was instead of a generic label.
     (mediaId || mappedType ? "[media message]" : `[unsupported: ${rawType || "unknown"}]`);
@@ -147,7 +154,11 @@ const extractFromPayload = (body) => {
   const messageType = mappedType || (mediaId ? "DOCUMENT" : "TEXT");
 
   // WA ID of the message being quoted (present when customer replies to a specific message)
-  const quotedWhatsappMessageId = msg.context?.id || null;
+  // An edit or delete points at the patient's original message.
+  const quotedWhatsappMessageId = msg.context?.id || msg.edit?.original_message_id || msg.revoke?.original_message_id || null;
+  // A note that the patient edited or deleted a message: shown in the chat, but
+  // not a new message from them (no unread, no waiting, no reopen, no bot).
+  const notice = rawType === "edit" || rawType === "revoke" || (rawType === "unsupported" && ["edit", "revoke"].includes(msg.unsupported?.type));
 
   return {
     // Which of our numbers received this. Meta has always sent it; the app
@@ -159,7 +170,8 @@ const extractFromPayload = (body) => {
     mediaId,
     messageType,
     rawType,
-    isRecognized: Boolean(mappedType),
+    isRecognized: Boolean(mappedType) || notice,
+    notice,
     whatsappMessageId: msg.id,
     // When the customer actually sent it (Meta's clock), not when we got it.
     sentAt: msg.timestamp ? new Date(Number(msg.timestamp) * 1000) : null,
@@ -579,7 +591,7 @@ const processChangePayload = async (body) => {
       return;
     }
 
-    const { phoneNumberId, phone, name, content, mediaId, messageType, rawType, isRecognized, whatsappMessageId, sentAt, quotedWhatsappMessageId, replyId, buttonPayload } = extracted;
+    const { phoneNumberId, phone, name, content, mediaId, messageType, rawType, isRecognized, notice, whatsappMessageId, sentAt, quotedWhatsappMessageId, replyId, buttonPayload } = extracted;
 
     // Route to the line that received the message. Meta already has its 200
     // (the delivery is saved); a failure below leaves the saved event
@@ -772,6 +784,14 @@ const processChangePayload = async (body) => {
       throw err;
     }
     console.log("Webhook: saved message id", message.id, quotedMessageId ? `(reply to ${quotedMessageId})` : "");
+
+    // NOTICE: the patient edited or deleted an earlier message. Shown in the
+    // chat as a note; nothing else happens (it isn't a new question).
+    if (notice) {
+      emitToNumber(number.id, "message.created", { message, conversationId: conversation.id });
+      emitToNumber(number.id, "conversation.updated", { conversationId: conversation.id });
+      return;
+    }
 
     // Is this answering a campaign? Never allowed to break message intake: the
     // message is already saved, and attribution is only a link on top of it.
