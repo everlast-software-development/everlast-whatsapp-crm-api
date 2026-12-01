@@ -893,10 +893,19 @@ const processChangePayload = async (body) => {
 
     if (optConfirmation) await sendOptConfirmation({ number, conversation, customer, text: optConfirmation });
 
+    // A tap on an appointment reminder's Confirm / Reschedule: the reminder
+    // answers it (utils/appointmentReminder.js), so no flow, AI or assignment.
+    let reminderTook = false;
+    if (buttonPayload) {
+      reminderTook = await require("../../utils/appointmentReminder")
+        .handleTap({ number, conversation, customer, buttonPayload })
+        .catch((err) => { console.error("Webhook: reminder tap failed:", err.message); return false; });
+    }
+
     // Campaign automation. After the message is saved and shown, so a flow
     // problem can never lose or delay the customer's message; handleInbound
     // catches its own errors.
-    const flowDone = flowEngine.handleInbound({
+    const flowDone = reminderTook ? Promise.resolve({ consumed: true }) : flowEngine.handleInbound({
       numberId: number.id,
       customer,
       conversation,

@@ -116,6 +116,11 @@ async function crmLinks(phones) {
 async function appointmentsOn(date) {
   const rows = await dok32.query(SQL, [date]);
   const links = await crmLinks(rows.map((r) => r.mobile));
+  // The appointment reminder sent for each (utils/appointmentReminder.js).
+  const reminders = rows.length
+    ? await prisma.appointmentReminder.findMany({ where: { appointmentId: { in: rows.map((r) => r.id) } }, select: { appointmentId: true, appointmentAt: true, status: true, response: true, createdAt: true } })
+    : [];
+  const reminderOf = new Map(reminders.map((x) => [`${x.appointmentId}|${x.appointmentAt.getTime()}`, x]));
 
   const messagedPhones = new Map(); // phone → time of the appointment its message is for
   const appointments = rows.map((r) => {
@@ -148,6 +153,10 @@ async function appointmentsOn(date) {
       statusGroup: group,
       willBeSent: !whyNot,
       whyNot,
+      reminder: (() => {
+        const x = reminderOf.get(`${r.id}|${Number(r.starttime)}`);
+        return x ? { status: x.status, response: x.response, at: x.createdAt } : null;
+      })(),
       customerId: link?.customerId ?? null,
       conversationId: link?.conversationId ?? null,
     };

@@ -1075,3 +1075,34 @@ model StoreMessage {
   @@index([kind, language])
   @@index([delivery, reportedAt])
 }
+
+// One appointment reminder per Dok32 appointment (and time): what was sent,
+// and how the patient answered (utils/appointmentReminder.js). The unique key
+// is what makes a reminder go out at most once, even if the job runs twice.
+model AppointmentReminder {
+  id               Int       @id @default(autoincrement())
+  // Dok32's "196".clinic_patient_appointment id, and when it starts.
+  appointmentId    String    @db.VarChar(40)
+  appointmentAt    DateTime
+  customerId       Int
+  conversationId   Int?
+  messageId        Int?
+  whatsappNumberId Int
+  phone            String    @db.VarChar(30)
+  // SENDING (claimed; never resent) → SENT | FAILED | SKIPPED
+  status           String    @db.VarChar(20)
+  error            String?
+  // CONFIRMED | RESCHEDULE, from the patient's button tap.
+  response         String?   @db.VarChar(20)
+  respondedAt      DateTime?
+  // What was filled in: name, treatment, date, time, provider, Dok32 status.
+  details          Json?
+  test             Boolean   @default(false)
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  @@unique([appointmentId, appointmentAt])
+  @@index([createdAt])
+  @@index([customerId])
+  @@index([conversationId])
+}

@@ -41,6 +41,8 @@ const REMOVED = [
   ["GET", "/api/stats/clinic-day"],
   ["GET", "/api/supervision/bookings"],
   ["GET", "/api/supervision/reports/bookings"],
+  // Deleting a sent message only hid it in the CRM (WhatsApp can't unsend), so it was removed.
+  ["DELETE", `/api/messages/${NOPE}`],
 ];
 
 // [method, path, permission it should require]
@@ -49,6 +51,9 @@ const ENDPOINTS = [
   ["GET", "/api/audit", "audit:read"],
   // the clinic's appointments (Dok32, read-only); a bad date → 400 past the guard
   ["GET", "/api/appointments?date=bad", "appointment:read"],
+  // automated messages (admins)
+  ["GET", "/api/automations/appointment-reminder", "settings:write"],
+  ["PUT", "/api/automations/appointment-reminder", "settings:write"],
   // saved replies
   ["GET", "/api/saved-replies", "saved_reply:read"],
   ["POST", "/api/saved-replies", "saved_reply:write"],
@@ -143,7 +148,6 @@ const ENDPOINTS = [
   ["PUT", `/api/conversations/${NOPE}/assign`, "conversation:assign"],
   ["GET", "/api/messages/search", "conversation:read"],
   ["POST", "/api/messages/send", "message:send"],
-  ["DELETE", `/api/messages/${NOPE}`, "message:delete_own"],
   // media
   ["GET", "/api/media-library", "media:read"],
   ["POST", "/api/media-library", "media:write"],

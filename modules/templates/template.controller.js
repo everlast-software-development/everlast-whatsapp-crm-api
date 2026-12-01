@@ -132,10 +132,17 @@ const getTemplates = async (req, res, next) => {
 
     // needsSetup: what an imported template still lacks before it can be sent
     // ("variables", "media") — computed, never stored, so it can't go stale.
+    // The appointment reminder's template fills its numbered blanks itself
+    // (Automated messages), so those don't need setting up.
+    const reminderTemplateId = require("../../utils/appSettings").getSetting("appointmentReminder")?.templateId ?? null;
     res.status(200).json({
       success: true,
       // fillIns: blanks the agent types when sending (date, time…).
-      data: templates.map((t) => ({ ...t, needsSetup: templateNeedsSetup(t), fillIns: fillInFields(t) })),
+      data: templates.map((t) => {
+        const automated = t.id === reminderTemplateId;
+        const needsSetup = templateNeedsSetup(t).filter((n) => !(automated && n === "variables"));
+        return { ...t, needsSetup, fillIns: fillInFields(t), usedBy: automated ? "Appointment reminder" : null };
+      }),
     });
   } catch (err) {
     next(err);

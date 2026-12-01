@@ -98,6 +98,7 @@ app.use("/api/supervision", require("./modules/supervision/supervision.routes"))
 app.use("/api/saved-replies", require("./modules/saved-replies/savedReply.routes"));
 app.use("/api/store", require("./modules/store/store.routes"));
 app.use("/api/appointments", require("./modules/appointments/appointments.routes"));
+app.use("/api/automations", require("./modules/automations/automations.routes"));
 // Dev-only tools (message/cost tracker). Never mounted in production.
 if (process.env.NODE_ENV !== "production") {
   app.use("/api/dev", require("./modules/dev/dev.routes"));

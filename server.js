@@ -38,6 +38,8 @@ connectDB().then(async () => {
     startFollowUpReminders();
     // Chats that came in while nobody was online go out to agents once they are.
     require("./utils/autoAssign").startBacklogSharing();
+    // The daily appointment reminder (Automated messages; off until switched on).
+    require("./utils/appointmentReminder").startReminderJob();
     // Messages the online store sends first: settle interrupted sends, retry delivery reports.
     require("./utils/storeEvents").startStoreJobs();
     // The first website drafts, made once (Templates → Website).
