@@ -10,9 +10,11 @@
 //   list      row:<rowId> per row
 //   carousel  card:<cardIndex>:<buttonId> per card quick reply, or `next` when
 //             the cards only have link buttons
-//   cards     card:<cardId>:<buttonId> per card quick reply, or `next` for
-//             link-only cards. Cards is WhatsApp's interactive (non-template)
-//             carousel: free inside the 24-hour window, no Meta approval.
+//   cards     card:<cardId>:<buttonId> per card quick reply, plus `next`
+//             ("Then"): sent right after the cards — e.g. "Or talk to us" —
+//             while the card buttons stay tappable. Cards is WhatsApp's
+//             interactive (non-template) carousel: free inside the 24-hour
+//             window, no Meta approval.
 //   question  next          (after a valid answer)
 //   tag       next
 //   assign    —             (hands the chat to a human; the run ends)
@@ -67,7 +69,7 @@ function handlesOf(node) {
       const taps = (d.cards || []).flatMap((c) =>
         (c.buttons || []).filter((b) => b.type !== "URL").map((b) => `card:${c.id}:${b.id}`),
       );
-      return taps.length ? taps : ["next"];
+      return [...taps, "next"];
     }
     case "question":
     case "tag":

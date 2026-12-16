@@ -409,10 +409,14 @@ async function walk(ctx, run, graph, startNodeId) {
           ),
         }));
         await sendBot(ctx, { kind: "cards", text: say(d.text), carousel });
-        if ((d.cards || []).some((c) => c.buttons.some((b) => b.type !== "URL"))) {
+        // "Then" goes on straight after the cards (their buttons still work
+        // later: any tap on a message this flow sent jumps to its branch).
+        // Without it, cards with buttons wait for a tap.
+        const then = nextNodeId(graph, node.id, "next");
+        if (!then && (d.cards || []).some((c) => c.buttons.some((b) => b.type !== "URL"))) {
           return prisma.flowRun.update({ where: { id: run.id }, data: { currentNodeId: node.id, data } });
         }
-        nodeId = nextNodeId(graph, node.id, "next");
+        nodeId = then;
         break;
       }
       case "question": {
