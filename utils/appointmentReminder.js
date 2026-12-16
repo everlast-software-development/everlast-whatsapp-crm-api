@@ -172,20 +172,17 @@ async function run({ date = tomorrowInClinic(), kind = "h24", trigger = "schedul
       }
       if (optedOut) { result.skipped++; continue; }
 
-      const conversation = await prisma.conversation.upsert({
+      // Not added to the inbox: no chat is made and nothing is saved in one.
+      // The patient's existing chat (if any) is only linked, for the history.
+      const conversation = await prisma.conversation.findUnique({
         where: { customerId_whatsappNumberId: { customerId: customer.id, whatsappNumberId: number.id } },
-        update: {},
-        create: { customerId: customer.id, whatsappNumberId: number.id },
+        select: { id: true },
       });
       const body = fillBody(template.body, row.values);
       const buttonParams = qrIndexes.slice(0, 2).map((index, i) => ({
         type: "button", sub_type: "quick_reply", index: String(index),
         parameters: [{ type: "payload", payload: `reminder:${reminder.id}:${i === 0 ? "confirm" : "reschedule"}` }],
       }));
-      const content = JSON.stringify({ headerType: template.headerType, header: template.header || undefined, headerMediaUrl: template.headerMediaUrl || undefined, body, footer: template.footer || undefined, buttons: ordered.length ? ordered : undefined });
-      let message = await prisma.message.create({
-        data: { conversationId: conversation.id, senderType: "BOT", senderId: null, origin: "REMINDER", content, messageType: "TEMPLATE", status: "PENDING" },
-      });
       try {
         const { whatsappMessageId } = await sendWhatsAppMessage({
           number: credentials, to: phone, content: body, messageType: "TEMPLATE",
@@ -193,19 +190,21 @@ async function run({ date = tomorrowInClinic(), kind = "h24", trigger = "schedul
           templateVariables: row.values, buttonParams,
           headerType: template.headerType, headerMediaUrl: template.headerMediaUrl || null,
         });
-        message = await prisma.message.update({ where: { id: message.id }, data: { whatsappMessageId, status: "SENT" } });
-        await prisma.appointmentReminder.update({ where: { id: reminder.id }, data: { status: "SENT", messageId: message.id, conversationId: conversation.id } });
+        // Delivery reports for it come back to this record (recordDelivery).
+        await prisma.appointmentReminder.update({
+          where: { id: reminder.id },
+          data: { status: "SENT", whatsappMessageId: whatsappMessageId || null, deliveryStatus: "SENT", conversationId: conversation?.id ?? null },
+        });
         result.sent++;
       } catch (err) {
         const meta = err.response?.data?.error;
         const why = meta ? `Meta error ${meta.code}: ${meta.error_user_msg || meta.message}` : err.message;
-        message = await prisma.message.update({ where: { id: message.id }, data: { status: "FAILED", errorCode: Number(meta?.code) || null, errorTitle: String(why).slice(0, 500) } });
-        await prisma.appointmentReminder.update({ where: { id: reminder.id }, data: { status: "FAILED", error: String(why).slice(0, 500), messageId: message.id, conversationId: conversation.id } });
+        await prisma.appointmentReminder.update({
+          where: { id: reminder.id },
+          data: { status: "FAILED", deliveryStatus: "FAILED", error: String(why).slice(0, 500), conversationId: conversation?.id ?? null },
+        });
         result.failed++;
       }
-      await prisma.conversation.update({ where: { id: conversation.id }, data: { lastMessage: body.slice(0, 200), lastMessageAt: new Date(), lastSenderType: "BOT" } });
-      emitToNumber(number.id, "message.created", { message, conversationId: conversation.id });
-      emitToNumber(number.id, "conversation.updated", { conversationId: conversation.id });
       await new Promise((r) => setTimeout(r, 250)); // gentle on Meta
     } catch (err) {
       console.error(`[Reminder] appointment ${a.id} (${kind}) failed:`, err.message);
@@ -268,30 +267,31 @@ async function handleTap({ number, conversation, customer, buttonPayload }) {
   if (reminder.response === action) return true; // a second tap on the same button: already answered
   await prisma.appointmentReminder.update({ where: { id: reminder.id }, data: { response: action, respondedAt: new Date() } });
 
+  // The automatic reply goes out but isn't added to the chat either; whether
+  // it went is kept on the reminder.
   const cfg = conf();
   const text = action === "CONFIRMED" ? cfg.confirmReply : cfg.rescheduleReply;
+  let reply;
   try {
     const credentials = await numbers.getCredentials(number.id);
-    let message = await prisma.message.create({
-      data: { conversationId: conversation.id, senderType: "BOT", senderId: null, origin: "REMINDER", content: text, messageType: "TEXT", status: "PENDING" },
-    });
-    try {
-      const { whatsappMessageId } = await sendWhatsAppMessage({ number: credentials, to: digitsOf(customer.phone), content: text, messageType: "TEXT" });
-      message = await prisma.message.update({ where: { id: message.id }, data: { whatsappMessageId, status: "SENT" } });
-    } catch (err) {
-      const meta = err.response?.data?.error;
-      message = await prisma.message.update({ where: { id: message.id }, data: { status: "FAILED", errorCode: Number(meta?.code) || null, errorTitle: (meta?.message || err.message).slice(0, 500) } });
-    }
-    await prisma.conversation.update({ where: { id: conversation.id }, data: { lastMessage: text.slice(0, 200), lastMessageAt: new Date(), lastSenderType: "BOT" } });
-    emitToNumber(number.id, "message.created", { message, conversationId: conversation.id });
+    await sendWhatsAppMessage({ number: credentials, to: digitsOf(customer.phone), content: text, messageType: "TEXT" });
+    reply = { sent: true, at: new Date().toISOString() };
   } catch (err) {
-    console.error("[Reminder] reply failed:", err.message);
+    const meta = err.response?.data?.error;
+    reply = { sent: false, error: String(meta?.message || err.message).slice(0, 300) };
+    console.error("[Reminder] reply failed:", reply.error);
   }
+  await prisma.appointmentReminder
+    .update({ where: { id: reminder.id }, data: { conversationId: conversation.id, details: { ...(reminder.details || {}), reply } } })
+    .catch(() => {});
+  reminder.details = { ...(reminder.details || {}), reply };
 
   const d = reminder.details || {};
   const what = [d.treatment, d.date && `on ${d.date}`, d.time && `at ${d.time}`].filter(Boolean).join(" ");
   if (action === "CONFIRMED") {
     await botReplied(conversation.id); // answered: nobody needs to reply
+    // Nothing for an agent to do: the tap doesn't count as unread work.
+    await prisma.conversation.update({ where: { id: conversation.id }, data: { unreadCount: 0 } }).catch(() => {});
     // Dok32 shows it too: status "Confirmed - W" (utils/dok32.js confirmByPatient).
     let dok32Result;
     try {
@@ -321,4 +321,26 @@ async function handleTap({ number, conversation, customer, buttonPayload }) {
   return true;
 }
 
-module.exports = { KINDS, run, plan, tick, dueAt, startReminderJob, handleTap, loadSetup, numberedBlanks, fillBody, isUtility, tomorrowInClinic, conf };
+// ── Delivery reports ──
+// The reminder isn't saved in a chat, so Meta's sent / delivered / read /
+// failed reports are matched by its message id here (webhook). Never goes
+// backwards (a late "delivered" after "read"); "failed" always wins.
+const DELIVERY_RANK = { SENT: 1, DELIVERED: 2, READ: 3 };
+async function recordDelivery(whatsappMessageId, mapped, errors) {
+  if (!whatsappMessageId) return false;
+  const r = await prisma.appointmentReminder.findFirst({ where: { whatsappMessageId }, select: { id: true, deliveryStatus: true } });
+  if (!r) return false;
+  const goesBack = mapped !== "FAILED" && (DELIVERY_RANK[r.deliveryStatus] ?? 0) > (DELIVERY_RANK[mapped] ?? 0);
+  if (goesBack) return true;
+  const e = Array.isArray(errors) && errors[0];
+  await prisma.appointmentReminder.update({
+    where: { id: r.id },
+    data: {
+      deliveryStatus: mapped,
+      ...(mapped === "FAILED" ? { status: "FAILED", error: `Meta error ${e?.code ?? "?"}: ${e?.title || e?.message || "not delivered"}`.slice(0, 500) } : {}),
+    },
+  });
+  return true;
+}
+
+module.exports = { KINDS, run, plan, recordDelivery, tick, dueAt, startReminderJob, handleTap, loadSetup, numberedBlanks, fillBody, isUtility, tomorrowInClinic, conf };

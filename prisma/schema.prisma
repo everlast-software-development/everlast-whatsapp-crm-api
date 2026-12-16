@@ -1089,6 +1089,10 @@ model AppointmentReminder {
   customerId       Int
   conversationId   Int?
   messageId        Int?
+  // Meta's id for the reminder (it isn't saved in the chat): delivery reports
+  // are matched by it and kept here — SENT | DELIVERED | READ | FAILED.
+  whatsappMessageId String?  @db.VarChar(120)
+  deliveryStatus   String?   @db.VarChar(20)
   whatsappNumberId Int
   phone            String    @db.VarChar(30)
   // SENDING (claimed; never resent) → SENT | FAILED | SKIPPED
@@ -1107,4 +1111,5 @@ model AppointmentReminder {
   @@index([createdAt])
   @@index([customerId])
   @@index([conversationId])
+  @@index([whatsappMessageId])
 }

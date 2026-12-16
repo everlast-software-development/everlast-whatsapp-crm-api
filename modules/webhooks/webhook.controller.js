@@ -328,7 +328,12 @@ const handleOneStatus = async (statusEntry) => {
   // whatsappMessageId is globally unique across Meta, so this lookup stays
   // correct without a number filter — but the emit still has to be scoped.
   const message = await findMessageForStatus(whatsappMessageId, statusEntry.timestamp);
-  if (!message) return;
+  if (!message) {
+    // An appointment reminder: sent without being saved in a chat, so its
+    // delivery report goes to the reminder record (utils/appointmentReminder.js).
+    await require("../../utils/appointmentReminder").recordDelivery(whatsappMessageId, mapped, statusEntry.errors).catch(() => {});
+    return;
+  }
 
   // 131050: the customer stopped marketing messages in WhatsApp itself. Record
   // it like any other opt-out so campaigns stop retrying them.
