@@ -631,8 +631,9 @@ async function botStaysOut(ctx, flow) {
  *   - Within the limit: null, the flow carries on.
  *   - Over it, not yet with the team: { nodeId } — the flow's "Contact us"
  *     step (null when the flow has none: the team gets the chat directly).
- *   - Over it and already with the team (handed off, or an agent has replied
- *     since): { quiet: true } — the agent takes it from here.
+ *   - Over it and the flow already handed this patient to the team in this
+ *     campaign (the limit's own hand-off, or their own "Contact us"):
+ *     { quiet: true } — the flow has stopped for them; the agent takes it.
  */
 async function overMessageLimit(ctx, flow, campaignId, since) {
   const limit = flow?.messageLimit;
@@ -649,8 +650,10 @@ async function overMessageLimit(ctx, flow, campaignId, since) {
     where: { conversationId: ctx.conversation.id, senderType: "CUSTOMER", createdAt: { gte: from } },
   });
   if (sent <= limit) return null;
-  const chat = await prisma.conversation.findUnique({ where: { id: ctx.conversation.id }, select: { handedOffAt: true, lastAgentReplyAt: true } });
-  if (chat?.handedOffAt || (chat?.lastAgentReplyAt && chat.lastAgentReplyAt > from)) return { quiet: true };
+  const handedOff = await prisma.flowRun.count({
+    where: { conversationId: ctx.conversation.id, status: "HANDED_OFF", completedAt: { gte: from } },
+  });
+  if (handedOff > 0) return { quiet: true };
   return { nodeId: contactStepOf(flow.graph) };
 }
 
