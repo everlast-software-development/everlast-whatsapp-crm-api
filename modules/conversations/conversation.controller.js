@@ -64,6 +64,8 @@ const getAllConversations = async (req, res, next) => {
     if (req.query.lastSenderType) where.lastSenderType = req.query.lastSenderType;
     // Server-side search — the sidebar only ever loads a page at a time, so
     // filtering client-side would miss any customer outside that window.
+    // Campaign-only chats (nobody has written yet) show up only when searched for.
+    if (!req.query.search) where.hiddenUntilReply = false;
     if (req.query.search) {
       const search = String(req.query.search).trim();
       where.customer = {

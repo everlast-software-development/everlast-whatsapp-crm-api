@@ -136,6 +136,23 @@ const DEFAULT_RETRY = {
 // (FLOW_TYPING_PAUSE_MS overrides it, e.g. 0 in tests.)
 const TYPING_PAUSE_MS = Number(process.env.FLOW_TYPING_PAUSE_MS ?? 1200);
 
+// Cards take Meta longer to deliver (it downloads every image first), so a
+// short message sent right after them used to land BEFORE them. The step after
+// cards waits until Meta reports the cards delivered (or failed) — the webhook
+// updates the message's status — for at most this long (a phone that's offline
+// never reports "delivered").
+const CARDS_LANDED_WAIT_MS = Number(process.env.FLOW_CARDS_WAIT_MS ?? 20000);
+const CARDS_POLL_MS = 700;
+async function waitUntilLanded(messageId) {
+  const until = Date.now() + CARDS_LANDED_WAIT_MS;
+  while (Date.now() < until) {
+    const m = await prisma.message.findUnique({ where: { id: messageId }, select: { status: true } });
+    if (!m || m.status === "DELIVERED" || m.status === "READ" || m.status === "FAILED") return m?.status ?? null;
+    await new Promise((r) => setTimeout(r, CARDS_POLL_MS));
+  }
+  return "TIMEOUT";
+}
+
 async function sendBot(ctx, { kind, text, mediaType, mediaUrl, footer, header, buttons, link, list, prebuilt, carousel }) {
   const { conversation, customer, numberId } = ctx;
   const credentials = await numbers.getCredentials(numberId);
@@ -408,11 +425,13 @@ async function walk(ctx, run, graph, startNodeId) {
             b.type === "URL" ? { type: "URL", title: b.title, url: b.url } : { type: "QUICK_REPLY", id: replyId(run.id, node.id, `${c.id}.${b.id}`), title: b.title },
           ),
         }));
-        await sendBot(ctx, { kind: "cards", text: say(d.text), carousel });
-        // "Then" goes on straight after the cards (their buttons still work
-        // later: any tap on a message this flow sent jumps to its branch).
-        // Without it, cards with buttons wait for a tap.
+        const sentCards = await sendBot(ctx, { kind: "cards", text: say(d.text), carousel });
+        // "Then" goes on right after the cards (their buttons still work
+        // later: any tap on a message this flow sent jumps to its branch) —
+        // once the cards have reached the phone, so the next message can't
+        // overtake them. Without it, cards with buttons wait for a tap.
         const then = nextNodeId(graph, node.id, "next");
+        if (then) await waitUntilLanded(sentCards.id);
         if (!then && (d.cards || []).some((c) => c.buttons.some((b) => b.type !== "URL"))) {
           return prisma.flowRun.update({ where: { id: run.id }, data: { currentNodeId: node.id, data } });
         }
@@ -570,12 +589,38 @@ async function hasOptedOut(ctx) {
  *     their mind.
  *   - From a finished run (completed, expired, replaced): start a fresh run
  *     from that point, keeping the answers already given (e.g. which offer).
- *   - Not while a person has the chat: after a hand-off the bot stays out
- *     until HANDOFF_QUIET_MS has passed with no reply from the team (a new
- *     tap on the campaign message can always start over).
+ *   - After a hand-off, depends on the flow's "Forgiving buttons" setting —
+ *     see botStaysOut. The same rule covers a new tap on the campaign button.
  *   - Never after STOP.
  */
 const HANDOFF_QUIET_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Whether the bot ignores a tap because the chat is with the team.
+ *   - Forgiving flow: never — the patient keeps browsing while they wait, and
+ *     the agent sees every tap in the inbox.
+ *   - Otherwise, once the latest run handed the chat to the team, the bot stays
+ *     out until the chat is resolved, or HANDOFF_QUIET_MS pass with no reply
+ *     from the team (so a forgotten chat doesn't lock the patient out).
+ * ctx.conversation is the chat as it was before this message (the webhook
+ * reopens a resolved chat), so "RESOLVED" means the team had closed it.
+ */
+async function botStaysOut(ctx, flow) {
+  if (flow?.forgiving) return false;
+  const latest = await prisma.flowRun.findFirst({
+    where: { conversationId: ctx.conversation.id },
+    orderBy: { startedAt: "desc" },
+    select: { status: true, completedAt: true },
+  });
+  if (latest?.status !== "HANDED_OFF") return false;
+  if (ctx.conversation.status === "RESOLVED") return false;
+  const quietSince = new Date(Date.now() - HANDOFF_QUIET_MS);
+  if (!latest.completedAt || latest.completedAt > quietSince) return true;
+  const teamReplied = await prisma.message.count({
+    where: { conversationId: ctx.conversation.id, senderType: "AGENT", campaignRecipientId: null, deletedAt: null, createdAt: { gt: quietSince } },
+  });
+  return teamReplied > 0;
+}
 
 async function resumeFromTap(ctx, tapped, active) {
   const source =
@@ -584,25 +629,10 @@ async function resumeFromTap(ctx, tapped, active) {
       : await prisma.flowRun.findUnique({ where: { id: tapped.runId }, include: { flow: true } });
   if (!source || source.conversationId !== ctx.conversation.id) return; // not this chat's flow
 
-  const latest = await prisma.flowRun.findFirst({
-    where: { conversationId: ctx.conversation.id },
-    orderBy: { startedAt: "desc" },
-    select: { status: true, completedAt: true },
-  });
-  if (latest?.status === "HANDED_OFF") {
-    // A patient coming back days later gets the menus again; a conversation
-    // the team is having now is never interrupted.
-    const quietSince = new Date(Date.now() - HANDOFF_QUIET_MS);
-    if (!latest.completedAt || latest.completedAt > quietSince) return;
-    const teamReplied = await prisma.message.count({
-      where: { conversationId: ctx.conversation.id, senderType: "AGENT", campaignRecipientId: null, deletedAt: null, createdAt: { gt: quietSince } },
-    });
-    if (teamReplied > 0) return;
-  }
-  if (await hasOptedOut(ctx)) return;
-
   const flow = source.flow;
   if (!flow || !flow.isActive) return;
+  if (await botStaysOut(ctx, flow)) return; // with the team — the agent sees the tap in the inbox
+  if (await hasOptedOut(ctx)) return;
   const graph = flow.graph;
   const node = nodeById(graph, tapped.nodeId);
   // A tap on a day or time from a retired Pick appointment step (sent before
@@ -688,6 +718,8 @@ function handleInbound({ numberId, customer, conversation, inbound, campaignRepl
     const startMatch = mayStart ? await matchCampaignStart(campaignReply.campaign.id, inbound) : null;
     if (startMatch) {
       consumed = true;
+      // Handed to the team and the flow isn't forgiving: the agent answers.
+      if (await botStaysOut(ctx, startMatch.flow)) return;
       await endActiveRuns(conversation.id, "STOPPED"); // a new tap on the campaign replaces any older run
       const data = emptyData();
       data.path.push({ node: startMatch.triggerId, choice: startMatch.label, at: new Date().toISOString() });

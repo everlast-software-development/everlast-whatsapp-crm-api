@@ -446,10 +446,16 @@ async function buildCustomerWhere(definition, opts = {}) {
   if (opts.search) {
     const q = String(opts.search).trim();
     if (q) {
+      // Phones are stored as digits with the country code (201221060213), but
+      // people type "+20 122 106 0213", "00201…" or the local "01221060213":
+      // match on the digits, without the leading zeros.
+      const digits = q.replace(/\D/g, "").replace(/^0+/, "");
+      const phoneTerms = [{ phone: { contains: q, mode: "insensitive" } }];
+      if (digits.length >= 6 && digits !== q) phoneTerms.push({ phone: { contains: digits } });
       outer.push({
         OR: [
           { name: { contains: q, mode: "insensitive" } },
-          { phone: { contains: q, mode: "insensitive" } },
+          ...phoneTerms,
           { email: { contains: q, mode: "insensitive" } },
           { chartNumber: { contains: q, mode: "insensitive" } },
         ],

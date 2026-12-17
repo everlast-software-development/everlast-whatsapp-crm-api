@@ -78,7 +78,7 @@ const listFlows = async (req, res, next) => {
     const flows = await prisma.flow.findMany({
       orderBy: { updatedAt: "desc" },
       select: {
-        id: true, name: true, description: true, isActive: true, createdAt: true, updatedAt: true,
+        id: true, name: true, description: true, isActive: true, forgiving: true, createdAt: true, updatedAt: true,
         createdBy: { select: { id: true, name: true, username: true } },
         _count: { select: { campaigns: true } },
       },
@@ -147,6 +147,7 @@ const createFlow = async (req, res, next) => {
         name,
         description: String(req.body.description || "").trim().slice(0, 500) || null,
         isActive: req.body.isActive !== false,
+        forgiving: req.body.forgiving === true,
         graph,
         createdById: req.user.id,
       },
@@ -197,6 +198,7 @@ const updateFlow = async (req, res, next) => {
     }
     if (req.body.description !== undefined) data.description = String(req.body.description || "").trim().slice(0, 500) || null;
     if (req.body.isActive !== undefined) data.isActive = Boolean(req.body.isActive);
+    if (req.body.forgiving !== undefined) data.forgiving = Boolean(req.body.forgiving);
     if (req.body.graph !== undefined) {
       const { graph, errors } = validateGraph(req.body.graph);
       if (errors.length) return invalidGraph(res, errors);
@@ -209,6 +211,7 @@ const updateFlow = async (req, res, next) => {
       details: {
         fields: Object.keys(data),
         ...(data.isActive !== undefined ? { isActive: data.isActive } : {}),
+        ...(data.forgiving !== undefined ? { forgiving: data.forgiving } : {}),
         // An admin changing a flow a submitted/running campaign uses.
         ...(locked ? { lockedByCampaign: { id: locked.id, name: locked.name, status: locked.status } } : {}),
       },
@@ -227,14 +230,14 @@ const duplicateFlow = async (req, res, next) => {
   try {
     const id = parseId(req.params.id);
     if (!id) return next(new AppError("Invalid flow id", 400));
-    const source = await prisma.flow.findUnique({ where: { id }, select: { id: true, name: true, description: true, graph: true } });
+    const source = await prisma.flow.findUnique({ where: { id }, select: { id: true, name: true, description: true, forgiving: true, graph: true } });
     if (!source) return next(new AppError("Flow not found", 404));
 
     // Room for the longest suffix within the name limit.
     const base = source.name.trim().slice(0, NAME_MAX - 12).trim() || "Flow";
     const name = await freeName((n) => flowNameTaken(n), base, copied);
     const flow = await prisma.flow.create({
-      data: { name, description: source.description, isActive: true, graph: source.graph, createdById: req.user.id },
+      data: { name, description: source.description, isActive: true, forgiving: source.forgiving, graph: source.graph, createdById: req.user.id },
     });
     logAudit({
       action: "flow.created", actor: req.user, targetType: "flow", targetId: flow.id,

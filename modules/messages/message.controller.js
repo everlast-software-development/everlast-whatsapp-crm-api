@@ -144,6 +144,8 @@ const sendMessage = async (req, res, next) => {
         lastMessage: messageContent,
         lastMessageAt: new Date(),
         lastSenderType: "AGENT",
+        // An agent writing shows a campaign-only chat in the inbox.
+        hiddenUntilReply: false,
         // A person answered: the patient is no longer waiting.
         ...(message.status !== "FAILED" ? { awaitingReplySince: null, lastAgentReplyAt: new Date() } : {}),
       },

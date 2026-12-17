@@ -1,0 +1,1 @@
+ALTER TABLE "Flow" ADD COLUMN "forgiving" BOOLEAN NOT NULL DEFAULT false;

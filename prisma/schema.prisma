@@ -403,6 +403,9 @@ model ListMember {
 // which is why customerId is no longer unique on its own.
 model Conversation {
   id                    Int                @id @default(autoincrement())
+  // Made by a campaign for someone who never wrote: kept out of the inbox lists
+  // (still found by search) until the patient replies or an agent writes.
+  hiddenUntilReply      Boolean            @default(false)
   customerId            Int
   customer              Customer           @relation(fields: [customerId], references: [id])
   whatsappNumberId      Int
@@ -741,6 +744,11 @@ model Flow {
   name        String
   description String?
   isActive    Boolean    @default(true)
+  // Forgiving buttons: every button this flow ever sent keeps working, even
+  // after the chat was handed to the team (the patient can keep browsing while
+  // they wait). Off: after a hand-off the bot ignores taps until the chat is
+  // resolved (or 24h pass with no reply from the team).
+  forgiving   Boolean    @default(false)
   graph       Json
   createdById Int
   createdBy   User       @relation(fields: [createdById], references: [id])

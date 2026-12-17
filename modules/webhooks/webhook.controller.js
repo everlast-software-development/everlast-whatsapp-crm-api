@@ -837,6 +837,8 @@ const processChangePayload = async (body) => {
         lastMessageAt: new Date(),
         lastSenderType: "CUSTOMER",
         lastCustomerMessageAt: new Date(),
+        // A campaign-only chat becomes inbox work now that the patient wrote.
+        hiddenUntilReply: false,
         // Starts the "waiting for a reply" clock if it isn't running already.
         ...patientWroteData(conversation),
         // The previous outcome (kept in the history) no longer shows as current.

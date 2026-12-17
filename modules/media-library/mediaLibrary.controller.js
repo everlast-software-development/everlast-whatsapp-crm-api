@@ -22,6 +22,22 @@ async function usageCountsByUrl(urls) {
   return new Map(usage.map((u) => [u.headerMediaUrl, u._count._all]));
 }
 
+// Flows (cards, message images) that point at each of these URLs. Flows keep
+// the link inside their graph JSON, so deleting the file breaks them: Meta
+// answers 131053 "Downloading media from weblink failed with http code 404"
+// and the whole cards message fails. Active flows only.
+async function flowsByUrl(urls) {
+  const out = new Map();
+  if (urls.length === 0) return out;
+  const flows = await prisma.flow.findMany({ where: { isActive: true }, select: { id: true, name: true, graph: true } });
+  const texts = flows.map((f) => ({ id: f.id, name: f.name, text: JSON.stringify(f.graph || {}) }));
+  for (const url of urls) {
+    const using = texts.filter((f) => f.text.includes(url)).map(({ id, name }) => ({ id, name }));
+    if (using.length) out.set(url, using);
+  }
+  return out;
+}
+
 const getAllMedia = async (req, res, next) => {
   try {
     const where = {};
@@ -32,11 +48,12 @@ const getAllMedia = async (req, res, next) => {
       where.mediaType = req.query.type;
     }
     const media = await prisma.mediaAsset.findMany({ where, orderBy: { createdAt: "desc" } });
-    const usageByUrl = await usageCountsByUrl(media.map((m) => m.url));
+    const urls = media.map((m) => m.url);
+    const [usageByUrl, flowUsage] = await Promise.all([usageCountsByUrl(urls), flowsByUrl(urls)]);
 
     res.status(200).json({
       success: true,
-      data: media.map((m) => ({ ...m, usageCount: usageByUrl.get(m.url) ?? 0 })),
+      data: media.map((m) => ({ ...m, usageCount: usageByUrl.get(m.url) ?? 0, usedInFlows: flowUsage.get(m.url) ?? [] })),
     });
   } catch (err) {
     next(err);
@@ -189,6 +206,14 @@ const deleteMedia = async (req, res, next) => {
     const id = parseInt(req.params.id);
     const asset = await prisma.mediaAsset.findUnique({ where: { id } });
     if (!asset) return next(new AppError("Media not found", 404));
+
+    // Deleting removes the file itself, so a flow still showing it would send
+    // a dead link. Refuse until the flow uses another image.
+    const inFlows = (await flowsByUrl([asset.url])).get(asset.url) || [];
+    if (inFlows.length) {
+      const names = inFlows.map((f) => `"${f.name}"`).join(", ");
+      return next(new AppError(`This image is still used in the flow${inFlows.length > 1 ? "s" : ""} ${names}. Swap it there first, then delete it.`, 409));
+    }
 
     try {
       // publicId holds the active provider's object key / public_id. If a row

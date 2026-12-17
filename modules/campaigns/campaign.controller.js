@@ -595,12 +595,19 @@ async function runCampaign(campaignId) {
       create: {
         customerId: recipient.customerId,
         whatsappNumberId: numberId,
-        status: "OPEN",
+        // Not inbox work until the patient replies (that reopens it and
+        // shows it — webhook.controller.js). Resolved keeps it out of every
+        // queue and of automatic assignment; hidden keeps it out of All.
+        status: "RESOLVED",
+        hiddenUntilReply: true,
         unreadCount: 0,
       },
       include: { assignedAgent: { select: { id: true, name: true, username: true } } },
     });
     const createdConversation = existed ? null : conversation.id;
+    // A chat that isn't in progress (resolved, or hidden above) doesn't move
+    // to the top of the inbox for a campaign; the message is still in its history.
+    const quietChat = conversation.status === "RESOLVED";
 
     // Shared with the test-send endpoint so a test proves something about
     // the real send. See utils/templateSend.js.
@@ -727,7 +734,7 @@ async function runCampaign(campaignId) {
       }),
       prisma.conversation.updateMany({
         where: { id: conversation.id },
-        data: { lastMessage: resolvedBody, lastMessageAt: now, lastSenderType: "AGENT" },
+        data: quietChat ? {} : { lastMessage: resolvedBody, lastMessageAt: now, lastSenderType: "AGENT" },
       }),
     ]);
     connectionTrouble = 0;
@@ -747,9 +754,8 @@ async function runCampaign(campaignId) {
     message = { ...message, whatsappMessageId, status: "SENT" };
     progressDirty = true;
 
-    if (createdConversation) emitToNumber(numberId, "conversation.created", { conversationId: conversation.id });
     emitToNumber(numberId, "message.created", { message, conversationId: conversation.id });
-    emitToNumber(numberId, "conversation.updated", { conversationId: conversation.id });
+    if (!quietChat) emitToNumber(numberId, "conversation.updated", { conversationId: conversation.id });
   };
 
   // Pause this campaign for a reason the loop found itself.
