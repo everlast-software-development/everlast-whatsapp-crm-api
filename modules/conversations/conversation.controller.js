@@ -558,7 +558,7 @@ const changeConversationStatus = async (req, res, next) => {
     const conversation = await prisma.conversation.update({
       where: { id: conversationId },
       // Resolving closes the matter: nobody is "waiting" on a resolved chat.
-      data: { status, ...(status === "RESOLVED" ? { awaitingReplySince: null } : {}) },
+      data: { status, ...(status === "RESOLVED" ? { awaitingReplySince: null, handedOffAt: null } : {}) },
       include: {
         customer: { select: { name: true, phone: true } },
         assignedAgent: { select: ASSIGNEE_SELECT },

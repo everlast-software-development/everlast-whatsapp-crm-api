@@ -259,11 +259,13 @@ async function sendBot(ctx, { kind, text, mediaType, mediaUrl, footer, header, b
   }
 
   const preview = prebuilt ? prebuilt.preview : kind === "list" || kind === "cards" || (buttons && buttons.length) ? text : content;
+  // The bot answered, so the patient isn't waiting for a person — unless they
+  // already asked for the team (handedOffAt): browsing the menus meanwhile
+  // doesn't take them out of Waiting.
+  const handedOff = (await prisma.conversation.findUnique({ where: { id: conversation.id }, select: { handedOffAt: true } }))?.handedOffAt;
   await prisma.conversation.update({
     where: { id: conversation.id },
-    // The bot answered, so the patient isn't waiting for a person (a hand-off
-    // starts that clock again).
-    data: { lastMessage: preview, lastMessageAt: new Date(), lastSenderType: "BOT", awaitingReplySince: null },
+    data: { lastMessage: preview, lastMessageAt: new Date(), lastSenderType: "BOT", ...(handedOff ? {} : { awaitingReplySince: null }) },
   });
   emitToNumber(numberId, "message.created", { message, conversationId: conversation.id });
   emitToNumber(numberId, "conversation.updated", { conversationId: conversation.id });
@@ -291,7 +293,7 @@ async function handToTeam(ctx, { agent = null, alert = {} } = {}) {
   const updated = await prisma.conversation.update({
     where: { id: ctx.conversation.id },
     // A flow's Assign step naming a person: theirs, like a hand assignment.
-    data: { status: "OPEN", ...(agent ? { assignedAgentId: agent.id, assignedAt: new Date(), assignedAuto: false } : {}) },
+    data: { status: "OPEN", handedOffAt: new Date(), ...(agent ? { assignedAgentId: agent.id, assignedAt: new Date(), assignedAuto: false } : {}) },
     select: { assignedAgent: { select: { id: true, username: true } } },
   });
   let announced = false;

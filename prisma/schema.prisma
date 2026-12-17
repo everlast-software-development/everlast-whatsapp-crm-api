@@ -425,6 +425,10 @@ model Conversation {
   // When the AI last handed this chat to the team: it stays quiet in it for
   // the next 24 hours, even if nobody has taken it yet.
   aiHandedOffAt         DateTime?
+  // When a flow handed the patient to the team ("Contact us"). While set, the
+  // patient stays waiting for a person even if they keep browsing the flow's
+  // menus; cleared when a staff member replies or the chat is resolved.
+  handedOffAt           DateTime?
   status                ConversationStatus @default(OPEN)
   unreadCount           Int                @default(0)
   lastMessage           String?

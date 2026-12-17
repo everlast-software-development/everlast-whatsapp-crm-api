@@ -7,7 +7,8 @@
 //
 //   patient writes            → set it (only if not already waiting)
 //   staff member replies      → clear it; lastAgentReplyAt = now
-//   flow bot replies          → clear it (the patient is talking to the bot)
+//   flow bot replies          → clear it (the patient is talking to the bot),
+//                               unless they already asked for the team (handedOffAt)
 //   flow hands to the team    → set it (now they are waiting for a person)
 //   campaign message          → leave it (a broadcast isn't an answer)
 //   chat resolved             → ignored by every "waiting" query
@@ -23,13 +24,13 @@ async function staffReplied(conversationId, at = new Date()) {
   await prisma.conversation.updateMany({
     where: { id: conversationId },
     // Answered: an automatic assignment is now the owner's for good (autoAssign.releaseUnanswered).
-    data: { awaitingReplySince: null, lastAgentReplyAt: at, assignedAuto: false },
+    data: { awaitingReplySince: null, handedOffAt: null, lastAgentReplyAt: at, assignedAuto: false },
   });
 }
 
 async function botReplied(conversationId) {
   await prisma.conversation.updateMany({
-    where: { id: conversationId },
+    where: { id: conversationId, handedOffAt: null },
     data: { awaitingReplySince: null },
   });
 }
