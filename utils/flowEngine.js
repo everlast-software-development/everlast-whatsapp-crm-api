@@ -624,6 +624,58 @@ async function botStaysOut(ctx, flow) {
   return teamReplied > 0;
 }
 
+/**
+ * The flow's message limit (Flow.messageLimit). Counts every message the
+ * patient sent since the campaign reached them (since the run started when
+ * there's no campaign) — taps, list choices and typed text alike.
+ *   - Within the limit: null, the flow carries on.
+ *   - Over it, not yet with the team: { nodeId } — the flow's "Contact us"
+ *     step (null when the flow has none: the team gets the chat directly).
+ *   - Over it and already with the team (handed off, or an agent has replied
+ *     since): { quiet: true } — the agent takes it from here.
+ */
+async function overMessageLimit(ctx, flow, campaignId, since) {
+  const limit = flow?.messageLimit;
+  if (!limit || limit < 1) return null;
+  let from = since || new Date(0);
+  if (campaignId) {
+    const recipient = await prisma.campaignRecipient.findUnique({
+      where: { campaignId_customerId: { campaignId, customerId: ctx.customer.id } },
+      select: { sentAt: true },
+    });
+    if (recipient?.sentAt) from = recipient.sentAt;
+  }
+  const sent = await prisma.message.count({
+    where: { conversationId: ctx.conversation.id, senderType: "CUSTOMER", createdAt: { gte: from } },
+  });
+  if (sent <= limit) return null;
+  const chat = await prisma.conversation.findUnique({ where: { id: ctx.conversation.id }, select: { handedOffAt: true, lastAgentReplyAt: true } });
+  if (chat?.handedOffAt || (chat?.lastAgentReplyAt && chat.lastAgentReplyAt > from)) return { quiet: true };
+  return { nodeId: contactStepOf(flow.graph) };
+}
+
+// The step the message limit sends the patient to: a Hand to agent step the
+// Start step leads to, else the first one in the flow.
+function contactStepOf(graph) {
+  const nodes = graph?.nodes || [];
+  const isAssign = (id) => nodes.some((n) => n.id === id && n.type === "assign");
+  const trigger = nodes.find((n) => n.type === "trigger");
+  const fromStart = trigger && (graph.edges || []).find((e) => e.source === trigger.id && isAssign(e.target));
+  if (fromStart) return fromStart.target;
+  return nodes.find((n) => n.type === "assign")?.id || null;
+}
+
+// Over the limit: walk into the "Contact us" step (or hand over directly).
+async function walkToLimit(ctx, run, graph, nodeId) {
+  const data = dataOf(run);
+  data.path.push({ limit: true, at: new Date().toISOString() });
+  run = await prisma.flowRun.update({ where: { id: run.id }, data: { data } });
+  if (nodeId) return safeWalk(ctx, run, graph, nodeId);
+  const flowRow = await prisma.flow.findUnique({ where: { id: run.flowId }, select: { name: true } });
+  await handToTeam(ctx, { alert: { flowName: flowRow?.name || "Flow", interest: "Message limit reached" } });
+  return finish(run, "HANDED_OFF", { data });
+}
+
 async function resumeFromTap(ctx, tapped, active) {
   const source =
     active && active.id === tapped.runId
@@ -644,6 +696,9 @@ async function resumeFromTap(ctx, tapped, active) {
   const choice = node && !retiredSlot && resolveTap(node, tapped.optionId);
   if (!choice && !retiredSlot) return; // that step or button was removed since — leave it to the agents
 
+  const over = await overMessageLimit(ctx, flow, source.campaignId, source.startedAt);
+  if (over?.quiet) return;
+
   let run = source;
   if (source.status !== "ACTIVE") {
     await endActiveRuns(ctx.conversation.id, "STOPPED"); // the new tap replaces whatever was running
@@ -658,6 +713,7 @@ async function resumeFromTap(ctx, tapped, active) {
     });
   }
 
+  if (over) return walkToLimit(ctx, run, graph, over.nodeId);
   if (retiredSlot) return safeWalk(ctx, run, graph, node.id);
 
   const data = dataOf(run);
@@ -720,6 +776,8 @@ function handleInbound({ numberId, customer, conversation, inbound, campaignRepl
     const startMatch = mayStart ? await matchCampaignStart(campaignReply.campaign.id, inbound) : null;
     if (startMatch) {
       consumed = true;
+      const over = await overMessageLimit(ctx, startMatch.flow, campaignReply.campaign.id, null);
+      if (over?.quiet) return;
       await endActiveRuns(conversation.id, "STOPPED"); // a new tap on the campaign replaces any older run
       const data = emptyData();
       data.path.push({ node: startMatch.triggerId, choice: startMatch.label, at: new Date().toISOString() });
@@ -732,7 +790,15 @@ function handleInbound({ numberId, customer, conversation, inbound, campaignRepl
           data,
         },
       });
+      if (over) return walkToLimit(ctx, run, startMatch.flow.graph, over.nodeId);
       return safeWalk(ctx, run, startMatch.flow.graph, startMatch.nextNodeId);
+    }
+
+    // Anything else said while a run is in progress counts toward the limit too.
+    if (active) {
+      const over = await overMessageLimit(ctx, active.flow, active.campaignId, active.startedAt);
+      if (over?.quiet) return;
+      if (over) return walkToLimit(ctx, active, active.flow.graph, over.nodeId);
     }
 
     // 3. A typed answer to a parked Question step.

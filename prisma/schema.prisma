@@ -753,6 +753,10 @@ model Flow {
   // rest for 24h (unless the team doesn't reply). The campaign's own button
   // always starts the flow either way.
   forgiving   Boolean    @default(false)
+  // Hand the patient to the team once they've sent more than this many
+  // messages since the campaign reached them (taps and typed text). Null = no
+  // limit. See flowEngine.overMessageLimit.
+  messageLimit Int?
   graph       Json
   createdById Int
   createdBy   User       @relation(fields: [createdById], references: [id])
