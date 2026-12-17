@@ -744,10 +744,10 @@ model Flow {
   name        String
   description String?
   isActive    Boolean    @default(true)
-  // Forgiving buttons: every button this flow ever sent keeps working, even
-  // after the chat was handed to the team (the patient can keep browsing while
-  // they wait). Off: after a hand-off the bot ignores taps until the chat is
-  // resolved (or 24h pass with no reply from the team).
+  // Forgiving buttons: every button this flow ever sent keeps working and the
+  // flow carries on, always. Off: right after a hand-off, old flow buttons
+  // rest for 24h (unless the team doesn't reply). The campaign's own button
+  // always starts the flow either way.
   forgiving   Boolean    @default(false)
   graph       Json
   createdById Int

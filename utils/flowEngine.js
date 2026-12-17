@@ -590,20 +590,18 @@ async function hasOptedOut(ctx) {
  *   - From a finished run (completed, expired, replaced): start a fresh run
  *     from that point, keeping the answers already given (e.g. which offer).
  *   - After a hand-off, depends on the flow's "Forgiving buttons" setting —
- *     see botStaysOut. The same rule covers a new tap on the campaign button.
+ *     see botStaysOut. (A tap on the campaign's own button always starts the
+ *     flow again — see handleInbound.)
  *   - Never after STOP.
  */
 const HANDOFF_QUIET_MS = 24 * 60 * 60 * 1000;
 
 /**
- * Whether the bot ignores a tap because the chat is with the team.
- *   - Forgiving flow: never — the patient keeps browsing while they wait, and
- *     the agent sees every tap in the inbox.
- *   - Otherwise, once the latest run handed the chat to the team, the bot stays
- *     out until the chat is resolved, or HANDOFF_QUIET_MS pass with no reply
- *     from the team (so a forgotten chat doesn't lock the patient out).
- * ctx.conversation is the chat as it was before this message (the webhook
- * reopens a resolved chat), so "RESOLVED" means the team had closed it.
+ * Whether the bot ignores a tap on an old flow button.
+ *   - Forgiving flow: never. Every button works and the flow carries on.
+ *   - Otherwise: right after a hand-off it rests, so it doesn't talk over the
+ *     team — until HANDOFF_QUIET_MS pass with no reply from the team. Campaign
+ *     sends aren't the team replying.
  */
 async function botStaysOut(ctx, flow) {
   if (flow?.forgiving) return false;
@@ -613,11 +611,13 @@ async function botStaysOut(ctx, flow) {
     select: { status: true, completedAt: true },
   });
   if (latest?.status !== "HANDED_OFF") return false;
-  if (ctx.conversation.status === "RESOLVED") return false;
   const quietSince = new Date(Date.now() - HANDOFF_QUIET_MS);
   if (!latest.completedAt || latest.completedAt > quietSince) return true;
   const teamReplied = await prisma.message.count({
-    where: { conversationId: ctx.conversation.id, senderType: "AGENT", campaignRecipientId: null, deletedAt: null, createdAt: { gt: quietSince } },
+    where: {
+      conversationId: ctx.conversation.id, senderType: "AGENT", campaignRecipientId: null, deletedAt: null,
+      sentForRecipients: { none: {} }, createdAt: { gt: quietSince },
+    },
   });
   return teamReplied > 0;
 }
@@ -718,8 +718,6 @@ function handleInbound({ numberId, customer, conversation, inbound, campaignRepl
     const startMatch = mayStart ? await matchCampaignStart(campaignReply.campaign.id, inbound) : null;
     if (startMatch) {
       consumed = true;
-      // Handed to the team and the flow isn't forgiving: the agent answers.
-      if (await botStaysOut(ctx, startMatch.flow)) return;
       await endActiveRuns(conversation.id, "STOPPED"); // a new tap on the campaign replaces any older run
       const data = emptyData();
       data.path.push({ node: startMatch.triggerId, choice: startMatch.label, at: new Date().toISOString() });
