@@ -1,7 +1,7 @@
 const { Prisma, CampaignCategory } = require("@prisma/client");
 const os = require("os");
 const prisma = require("../../config/prisma");
-const { periodOf } = require("./campaignPeriod");
+const { periodOf, campaignReplyMessages } = require("./campaignPeriod");
 const AppError = require("../../utils/AppError");
 const { sendWhatsAppMessage } = require("../../utils/whatsappClient");
 const { emitToNumber } = require("../../utils/socket");
@@ -1086,9 +1086,11 @@ const getCampaignReplies = async (req, res, next) => {
     if (!campaign) return next(new AppError("Campaign not found", 404));
 
     // ?from=&to= (Dubai days): only people who wrote back inside the period.
+    // In a period: everyone who wrote anything in it (taps in the flow too),
+    // not only people whose first reply fell in it.
     const period = periodOf(req.query);
-    const inPeriod = period ? { createdAt: { gte: period.gte, lt: period.lt } } : null;
-    const where = { campaignId: id, repliedAt: { not: null }, ...(inPeriod ? { replies: { some: { ...inPeriod, deletedAt: null } } } : {}) };
+    const activeIds = period ? [...new Set((await campaignReplyMessages(id, campaign.whatsappNumberId, period)).map((m) => m.recipientId))] : null;
+    const where = { campaignId: id, repliedAt: { not: null }, ...(activeIds ? { id: { in: activeIds } } : {}) };
     const [recipients, total] = await Promise.all([
       prisma.campaignRecipient.findMany({
         where,
@@ -1100,7 +1102,6 @@ const getCampaignReplies = async (req, res, next) => {
           repliedAt: true,
           customer: { select: { id: true, name: true, phone: true } },
           replies: {
-            ...(inPeriod ? { where: { ...inPeriod, deletedAt: null } } : {}),
             orderBy: { createdAt: "asc" },
             take: 1,
             select: { id: true, content: true, messageType: true, createdAt: true },

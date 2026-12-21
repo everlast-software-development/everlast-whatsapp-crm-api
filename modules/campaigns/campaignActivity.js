@@ -5,7 +5,7 @@
 
 const prisma = require("../../config/prisma");
 const AppError = require("../../utils/AppError");
-const { periodOf, dubaiDay, dayStart, DAY_MS } = require("./campaignPeriod");
+const { periodOf, dubaiDay, dayStart, DAY_MS, campaignReplyMessages } = require("./campaignPeriod");
 const { tapTitles, norm } = require("./campaignExport");
 
 const MAX_DAYS = 366;
@@ -16,7 +16,7 @@ const getCampaignActivity = async (req, res, next) => {
     const campaign = await prisma.campaign.findFirst({
       where: { id, whatsappNumberId: req.numberId, deletedAt: null },
       select: {
-        id: true, startedAt: true, createdAt: true,
+        id: true, startedAt: true, createdAt: true, whatsappNumberId: true,
         template: { select: { buttons: true, cards: true } },
         flow: { select: { graph: true } },
       },
@@ -32,10 +32,7 @@ const getCampaignActivity = async (req, res, next) => {
     const range = { gte: period.gte, lt: period.lt };
 
     const [replies, handoffs, firstReplies] = await Promise.all([
-      prisma.message.findMany({
-        where: { campaignRecipient: { campaignId: id }, senderType: "CUSTOMER", deletedAt: null, createdAt: range },
-        select: { campaignRecipientId: true, content: true, createdAt: true },
-      }),
+      campaignReplyMessages(id, campaign.whatsappNumberId, period),
       prisma.flowRun.findMany({
         where: { campaignId: id, status: "HANDED_OFF", completedAt: range },
         select: { customerId: true, completedAt: true },
@@ -58,13 +55,13 @@ const getCampaignActivity = async (req, res, next) => {
     let taps = 0;
     for (const m of replies) {
       const row = dayRow(dubaiDay(m.createdAt));
-      row.replied.add(m.campaignRecipientId);
+      row.replied.add(m.recipientId);
       row.messages += 1;
-      replied.add(m.campaignRecipientId);
+      replied.add(m.recipientId);
       if (titles.has(norm(m.content))) {
-        row.clicked.add(m.campaignRecipientId);
+        row.clicked.add(m.recipientId);
         row.taps += 1;
-        clicked.add(m.campaignRecipientId);
+        clicked.add(m.recipientId);
         taps += 1;
       }
     }

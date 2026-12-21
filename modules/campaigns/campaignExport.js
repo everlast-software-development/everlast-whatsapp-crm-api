@@ -9,7 +9,7 @@ const prisma = require("../../config/prisma");
 const AppError = require("../../utils/AppError");
 const { roleHasPermission } = require("../../config/permissions");
 const { groupOf } = require("./campaignResend");
-const { periodOf } = require("./campaignPeriod");
+const { periodOf, campaignReplyMessages } = require("./campaignPeriod");
 
 const GROUP_LABEL = {
   replied: "Replied",
@@ -127,28 +127,17 @@ const exportCampaign = async (req, res, next) => {
     const titles = tapTitles(campaign.template, campaign.flow?.graph);
     const tapsByRecipient = new Map();
     // Replies inside the period, per recipient.
+    // Everything they wrote back (every tap in the flow too), not just the
+    // first reply, inside the period when there is one.
     const periodReplies = new Map();
-    if (period) {
-      const grouped = await prisma.message.groupBy({
-        by: ["campaignRecipientId"],
-        where: { campaignRecipient: { campaignId: id }, senderType: "CUSTOMER", deletedAt: null, createdAt: { gte: period.gte, lt: period.lt } },
-        _count: { _all: true },
-      });
-      for (const g of grouped) periodReplies.set(g.campaignRecipientId, g._count._all);
-    }
-    if (titles.size) {
-      const replies = await prisma.message.findMany({
-        where: { campaignRecipient: { campaignId: id }, senderType: "CUSTOMER", deletedAt: null, ...(period ? { createdAt: { gte: period.gte, lt: period.lt } } : {}) },
-        orderBy: { createdAt: "asc" },
-        select: { campaignRecipientId: true, content: true, createdAt: true },
-      });
-      for (const m of replies) {
-        const t = String(m.content || "").trim();
-        if (!titles.has(norm(t))) continue;
-        const cur = tapsByRecipient.get(m.campaignRecipientId) || { first: m.createdAt, list: [] };
-        cur.list.push(t);
-        tapsByRecipient.set(m.campaignRecipientId, cur);
-      }
+    const written = await campaignReplyMessages(id, numberId, period);
+    for (const m of written) {
+      periodReplies.set(m.recipientId, (periodReplies.get(m.recipientId) || 0) + 1);
+      const t = String(m.content || "").trim();
+      if (!titles.has(norm(t))) continue;
+      const cur = tapsByRecipient.get(m.recipientId) || { first: m.createdAt, list: [] };
+      cur.list.push(t);
+      tapsByRecipient.set(m.recipientId, cur);
     }
 
     const rows = recipients.map((r) => {
