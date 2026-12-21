@@ -322,7 +322,7 @@ const listFlowRuns = async (req, res, next) => {
         skip: (page - 1) * limit,
         take: limit,
         include: {
-          customer: { select: { id: true, name: true, phone: true } },
+          customer: { select: { id: true, name: true, phone: true, chartNumber: true } },
           campaign: { select: { id: true, name: true } },
         },
       }),
