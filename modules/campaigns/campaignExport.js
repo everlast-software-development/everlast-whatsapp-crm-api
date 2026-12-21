@@ -9,6 +9,7 @@ const prisma = require("../../config/prisma");
 const AppError = require("../../utils/AppError");
 const { roleHasPermission } = require("../../config/permissions");
 const { groupOf } = require("./campaignResend");
+const { periodOf } = require("./campaignPeriod");
 
 const GROUP_LABEL = {
   replied: "Replied",
@@ -73,6 +74,8 @@ const exportCampaign = async (req, res, next) => {
   try {
     const id = parseInt(req.params.id);
     const canReadChats = roleHasPermission(req.user.role, "conversation:read");
+    // ?from=&to= (Dubai days): replies and clicks counted only inside it.
+    const period = periodOf(req.query);
     const campaign = await prisma.campaign.findFirst({
       where: { id, whatsappNumberId: req.numberId, deletedAt: null },
       select: {
@@ -123,9 +126,19 @@ const exportCampaign = async (req, res, next) => {
     // Only the titles are exported (our own wording), never typed text.
     const titles = tapTitles(campaign.template, campaign.flow?.graph);
     const tapsByRecipient = new Map();
+    // Replies inside the period, per recipient.
+    const periodReplies = new Map();
+    if (period) {
+      const grouped = await prisma.message.groupBy({
+        by: ["campaignRecipientId"],
+        where: { campaignRecipient: { campaignId: id }, senderType: "CUSTOMER", deletedAt: null, createdAt: { gte: period.gte, lt: period.lt } },
+        _count: { _all: true },
+      });
+      for (const g of grouped) periodReplies.set(g.campaignRecipientId, g._count._all);
+    }
     if (titles.size) {
       const replies = await prisma.message.findMany({
-        where: { campaignRecipient: { campaignId: id }, senderType: "CUSTOMER", deletedAt: null },
+        where: { campaignRecipient: { campaignId: id }, senderType: "CUSTOMER", deletedAt: null, ...(period ? { createdAt: { gte: period.gte, lt: period.lt } } : {}) },
         orderBy: { createdAt: "asc" },
         select: { campaignRecipientId: true, content: true, createdAt: true },
       });
@@ -149,6 +162,7 @@ const exportCampaign = async (req, res, next) => {
         name: r.customer.name || "",
         phone: r.customer.phone,
         chartNumber: r.customer.chartNumber || "",
+        repliesInPeriod: period ? periodReplies.get(r.id) || 0 : null,
         clicked: !!taps,
         firstClickAt: taps ? taps.first : null,
         clicks: taps ? taps.list.length : 0,
@@ -202,6 +216,7 @@ const exportCampaign = async (req, res, next) => {
           audience: campaign.audienceSnapshot || null,
         },
         includesReplyText: canReadChats,
+        period: period ? { from: period.from, to: period.to } : null,
         rows,
       },
     });
@@ -210,4 +225,4 @@ const exportCampaign = async (req, res, next) => {
   }
 };
 
-module.exports = { exportCampaign };
+module.exports = { exportCampaign, tapTitles, norm };
