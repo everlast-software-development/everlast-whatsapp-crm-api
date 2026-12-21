@@ -13,12 +13,16 @@ const SLA_MINUTES = 30;
 // A wait older than this has "gone cold": the patient wrote long ago and
 // nobody answered. Shown on its own tab so it doesn't bury today's chats.
 const RECENT_MS = 24 * 60 * 60 * 1000;
+// Messages per page in a chat's timeline ("Load older messages" fetches more).
+const MESSAGE_PAGE = 100;
 // Flow runs idle this long without finishing count as dropped halfway.
 const STALLED_FLOW_MS = 60 * 60 * 1000;
 // A flow run keeps its collected answers under data.answers.
 const answersOf = (data) => (data && typeof data === "object" && data.answers && typeof data.answers === "object" ? data.answers : {});
 
 const PERSON = { select: { id: true, name: true, username: true } };
+// What a chat's timeline shows of each message (the failure reason included).
+const MESSAGE_SELECT = { id: true, senderType: true, content: true, messageType: true, mediaUrl: true, status: true, errorCode: true, errorTitle: true, createdAt: true, sender: PERSON };
 
 // Midnight today in the clinic's time zone.
 function startOfLocalDay(now = new Date()) {
@@ -226,6 +230,9 @@ const getConversations = async (req, res, next) => {
     const where = { ...numberFilter(req) };
     if (req.query.agentId === "unassigned") where.assignedAgentId = null;
     else if (Number.isInteger(parseInt(req.query.agentId))) where.assignedAgentId = parseInt(req.query.agentId);
+    // ?days= : only chats with a message in the last N days (any filter).
+    const days = parseInt(req.query.days);
+    if (Number.isInteger(days) && days > 0) where.lastMessageAt = { gte: new Date(Date.now() - days * 24 * 60 * 60 * 1000) };
     const search = String(req.query.search || "").trim();
     if (search) {
       where.customer = { OR: [{ name: { contains: search, mode: "insensitive" } }, { phone: { contains: search.replace(/^\+/, "") } }] };
@@ -367,14 +374,14 @@ const getConversationTimeline = async (req, res, next) => {
     });
     if (!conversation) return next(new AppError("Conversation not found", 404));
 
-    const messages = (
-      await prisma.message.findMany({
-        where: { conversationId: id },
-        orderBy: { createdAt: "desc" },
-        take: 60,
-        select: { id: true, senderType: true, content: true, messageType: true, mediaUrl: true, status: true, createdAt: true, sender: PERSON },
-      })
-    ).reverse();
+    const latest = await prisma.message.findMany({
+      where: { conversationId: id },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      take: MESSAGE_PAGE + 1,
+      select: MESSAGE_SELECT,
+    });
+    const hasOlder = latest.length > MESSAGE_PAGE;
+    const messages = latest.slice(0, MESSAGE_PAGE).reverse();
 
     // How long each wait lasted, from the messages shown.
     const waits = [];
@@ -426,12 +433,38 @@ const getConversationTimeline = async (req, res, next) => {
         waitingMinutes,
         overSla: waitingMinutes !== null && waitingMinutes >= SLA_MINUTES,
         messages,
+        hasOlder,
         otherChats,
         waits: waits.reverse(),
         history,
         slaMinutes: SLA_MINUTES,
       },
     });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// ─── GET /api/supervision/conversations/:id/messages?before=<messageId> ─────
+// Older messages of a chat, a page at a time, for "Load older messages".
+// Read-only: looking never marks anything read or tells the agent.
+const getOlderMessages = async (req, res, next) => {
+  try {
+    const id = parseInt(req.params.id);
+    const before = parseInt(req.query.before);
+    if (!Number.isInteger(id) || !Number.isInteger(before)) return next(new AppError("Invalid request", 400));
+    const anchor = await prisma.message.findFirst({ where: { id: before, conversationId: id }, select: { createdAt: true, id: true } });
+    if (!anchor) return next(new AppError("Message not found", 404));
+    const older = await prisma.message.findMany({
+      where: {
+        conversationId: id,
+        OR: [{ createdAt: { lt: anchor.createdAt } }, { createdAt: anchor.createdAt, id: { lt: anchor.id } }],
+      },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      take: MESSAGE_PAGE + 1,
+      select: MESSAGE_SELECT,
+    });
+    res.status(200).json({ success: true, data: { messages: older.slice(0, MESSAGE_PAGE).reverse(), hasOlder: older.length > MESSAGE_PAGE } });
   } catch (err) {
     next(err);
   }
@@ -578,4 +611,4 @@ const getSeenBy = async (req, res, next) => {
   }
 };
 
-module.exports = { getOverview, getConversations, getConversationTimeline, getSeenBy, getActivity, SLA_MINUTES, startOfLocalDay, responseTimes, messageText, _flowState: flowState };
+module.exports = { getOverview, getConversations, getConversationTimeline, getOlderMessages, getSeenBy, getActivity, SLA_MINUTES, startOfLocalDay, responseTimes, messageText, _flowState: flowState };
