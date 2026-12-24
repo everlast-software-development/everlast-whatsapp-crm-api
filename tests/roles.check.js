@@ -63,10 +63,12 @@ const ENDPOINTS = [
   ["GET", "/api/campaigns", "campaign:read"],
   ["GET", "/api/campaigns/active-progress", "campaign:read"],
   // Flows: the steps for every campaign reader, how patients went through them
-  // only with flow:results (the Director sees the tree, not the runs).
+  // only with flow:results. Changing a flow needs campaign:write.
   ["GET", "/api/campaigns/flows", "campaign:read"],
   ["GET", `/api/campaigns/flows/${NOPE}`, "campaign:read"],
   ["GET", `/api/campaigns/flows/${NOPE}/runs`, "flow:results"],
+  ["PUT", `/api/campaigns/flows/${NOPE}`, "campaign:write"],
+  ["DELETE", `/api/campaigns/flows/${NOPE}`, "campaign:write"],
   ["GET", `/api/campaigns/${NOPE}`, "campaign:read"],
   ["GET", `/api/campaigns/${NOPE}/replies`, "campaign:read"],
   ["POST", "/api/campaigns", "campaign:write"],

@@ -61,10 +61,13 @@ const ALL_PERMISSIONS = [
   "campaign:send",
   "campaign:control",
   // How patients went through a flow: the Responses tab and its run list
-  // (GET /api/campaigns/flows/:id/runs) and the run counts. Without it a
-  // campaign:read role sees only the flow itself, as a read-only tree.
-  // ADMIN, MARKETING and SUPERVISOR; not DIRECTOR.
+  // (GET /api/campaigns/flows/:id/runs), its CSV and the run counts. ADMIN,
+  // MARKETING, SUPERVISOR and DIRECTOR.
   "flow:results",
+  // Seeing a flow's steps next to its responses without being able to edit
+  // them (campaign:write is the builder). DIRECTOR; a SUPERVISOR has
+  // flow:results without it, so the flow page shows them the responses only.
+  "flow:steps",
   // Media
   "media:upload",
   "media:read",
@@ -165,14 +168,15 @@ const ROLE_PERMISSIONS = {
 
   // Leadership (a director): follows how the clinic is doing without working
   // in it. Every dashboard and report, the Supervision page and campaign
-  // results — all read-only. Flows show as a read-only tree of steps, without
-  // how patients went through them (no flow:results). No conversation:write, so never assignable
+  // results — all read-only. Flows show as a read-only tree of steps plus the
+  // patients' responses (and their CSV); no campaign:write, so nothing about a
+  // flow can be changed. No conversation:write, so never assignable
   // and never on a team list; no conversation:assign, so no hand-overs.
   // user:read gives the names the report filters show.
   DIRECTOR: [
     "stats:read", "stats:team", "stats:marketing", "stats:spend",
     "team:supervise",
-    "campaign:read",
+    "campaign:read", "flow:results", "flow:steps",
     "user:read",
     "number:read", "number:use_any",
   ],
