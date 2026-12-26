@@ -36,6 +36,7 @@ const numbers = require("./whatsappNumbers");
 const { sendWhatsAppMessage, sendTypingIndicator } = require("./whatsappClient");
 const { emitToNumber, emitToNumberStaff } = require("./socket");
 const { botReplied, handedToTeam } = require("./followUp");
+const { saveHandoffAlert } = require("./handoffAlert");
 const { logError } = require("./errorLog");
 const store = require("./storeEvents");
 const linkPreview = require("./linkPreview");
@@ -347,6 +348,7 @@ async function sendAnswer(conversationId, numberId, phone, data) {
 async function handOver(conversationId, numberId, summary) {
   await prisma.conversation.update({ where: { id: conversationId }, data: { aiActiveAt: null, aiHandedOffAt: new Date() } });
   await handedToTeam(conversationId);
+  const at = await saveHandoffAlert(conversationId, { flowName: "AI assistant", interest: summary || null });
   if (summary) {
     await prisma.conversationNote
       .create({ data: { conversationId, authorId: null, body: `AI hand-over: ${summary}` } })
@@ -367,7 +369,7 @@ async function handOver(conversationId, numberId, summary) {
       agentUsername: null,
       flowName: "AI assistant",
       interest: summary || null,
-      at: new Date().toISOString(),
+      at,
     });
   }
 }

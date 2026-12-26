@@ -24,6 +24,7 @@ const numbers = require("./whatsappNumbers");
 const { sendWhatsAppMessage, sendTypingIndicator } = require("./whatsappClient");
 const { emitToNumber, emitToNumberStaff } = require("./socket");
 const { handedToTeam } = require("./followUp");
+const { saveHandoffAlert } = require("./handoffAlert");
 const { isAssignable } = require("./conversationAssignment");
 const logAudit = require("./audit");
 const { logError } = require("./errorLog");
@@ -311,19 +312,21 @@ async function handToTeam(ctx, { agent = null, alert = {} } = {}) {
     });
   }
   emitToNumber(ctx.numberId, "conversation.updated", { conversationId: ctx.conversation.id });
+  // From now on the patient is waiting for a person.
+  await handedToTeam(ctx.conversation.id);
   // Tell the team, wherever they are in the CRM, that a customer is waiting
-  // for a person — with what they were looking at.
+  // for a person — with what they were looking at. Saved as well, for whoever
+  // logs in later.
+  const at = await saveHandoffAlert(ctx.conversation.id, alert);
   emitToNumberStaff(ctx.numberId, "flow.handoff", {
     conversationId: ctx.conversation.id,
     customerName: ctx.customer.name || null,
     customerPhone: ctx.customer.phone,
     agentId: agent?.id ?? null,
     agentUsername: agent?.username ?? null,
-    at: new Date().toISOString(),
+    at,
     ...alert,
   });
-  // From now on the patient is waiting for a person.
-  await handedToTeam(ctx.conversation.id);
 }
 
 async function finish(run, status, extra = {}) {

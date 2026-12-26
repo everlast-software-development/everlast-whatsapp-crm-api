@@ -5,6 +5,7 @@ const { emitToNumber } = require("../../utils/socket");
 const logAudit = require("../../utils/audit");
 const { ASSIGNEE_SELECT, isAssignable, assertMayAssign, assertMayChangeChat } = require("../../utils/conversationAssignment");
 const numbers = require("../../utils/whatsappNumbers");
+const { openHandoffAlerts } = require("../../utils/handoffAlert");
 const { mayUseNumber } = require("../../middleware/whatsappNumber");
 const { windowState } = require("../../utils/messagingWindow");
 const { sendTypingIndicator } = require("../../utils/whatsappClient");
@@ -218,6 +219,18 @@ const sendConversationTyping = async (req, res, next) => {
 // what flows collected from them, the chat's media, docs and
 // links, and the campaigns they received.
 const URL_RE = /https?:\/\/[^\s<>"')\]]+/gi;
+// ─── GET /api/conversations/handoff-alerts ──────────────────────────────────
+// Patients on every line this person may use who asked for a person and are
+// still waiting — so someone who logs in later sees the alerts they missed.
+const getHandoffAlerts = async (req, res, next) => {
+  try {
+    const lines = (await numbers.getAll()).filter((l) => mayUseNumber(req.user, l));
+    res.status(200).json({ success: true, data: await openHandoffAlerts(lines.map((l) => l.id)) });
+  } catch (err) {
+    next(err);
+  }
+};
+
 // ─── GET /api/conversations/line-counts ─────────────────────────────────────
 // Every active line at once — so an agent sees that another line has unread
 // chats or waiting patients without switching to it.
@@ -674,6 +687,7 @@ const getAiHandoff = async (req, res, next) => {
 
 module.exports = {
   getAiHandoff,
+  getHandoffAlerts,
   getLineCounts,
   getAllConversations,
   getConversationCounts,

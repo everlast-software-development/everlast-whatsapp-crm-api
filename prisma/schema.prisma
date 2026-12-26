@@ -429,6 +429,11 @@ model Conversation {
   // patient stays waiting for a person even if they keep browsing the flow's
   // menus; cleared when a staff member replies or the chat is resolved.
   handedOffAt           DateTime?
+  // The last "wants to talk to an agent" alert: when it was raised, and what it
+  // says ({ flowName, interest }). Kept so people who log in later still see it
+  // while the patient waits (utils/handoffAlert.js).
+  handoffAlertAt        DateTime?
+  handoffAlert          Json?
   status                ConversationStatus @default(OPEN)
   unreadCount           Int                @default(0)
   lastMessage           String?

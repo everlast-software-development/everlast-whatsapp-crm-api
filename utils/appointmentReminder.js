@@ -27,6 +27,7 @@ const { getSetting } = require("./appSettings");
 const { sendWhatsAppMessage } = require("./whatsappClient");
 const { emitToNumber, emitToNumberStaff } = require("./socket");
 const { botReplied, handedToTeam } = require("./followUp");
+const { saveHandoffAlert } = require("./handoffAlert");
 const { logError } = require("./errorLog");
 const { groupButtons } = require("./templateValidation");
 const { fillBlanks } = require("./reminderFields");
@@ -307,12 +308,13 @@ async function handleTap({ number, conversation, customer, buttonPayload }) {
     // A person must find a new time: waiting, a note, and an agent.
     await handedToTeam(conversation.id);
     const note = `Asked to reschedule ${what || "their appointment"} (appointment reminder).`;
+    const at = await saveHandoffAlert(conversation.id, { flowName: "Appointment reminder", interest: note });
     await prisma.conversationNote.create({ data: { conversationId: conversation.id, authorId: null, body: note } }).catch(() => {});
     const agent = await require("./autoAssign").autoAssign(conversation.id, { reason: "Reschedule request", note });
     if (!agent) {
       emitToNumberStaff(number.id, "flow.handoff", {
         conversationId: conversation.id, customerName: customer.name || null, customerPhone: customer.phone,
-        agentId: null, agentUsername: null, flowName: "Appointment reminder", interest: note, at: new Date().toISOString(),
+        agentId: null, agentUsername: null, flowName: "Appointment reminder", interest: note, at,
       });
     }
   }

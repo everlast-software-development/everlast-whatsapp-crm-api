@@ -14,6 +14,7 @@ const {
   changeConversationStatus,
   createOrGetConversation,
   getLineCounts,
+  getHandoffAlerts,
 } = require("./conversation.controller");
 const { optOut, liftOptOut } = require("./optout.controller");
 const { setOutcome, listNotes, addNote, deleteNote } = require("./outcome.controller");
@@ -26,6 +27,8 @@ router.get("/", requirePermission("conversation:read"), getAllConversations);
 router.get("/counts", requirePermission("conversation:read"), getConversationCounts);
 // Unread / waiting on every line (for the line switcher).
 router.get("/line-counts", requirePermission("conversation:read"), getLineCounts);
+// Patients on any line who asked for a person and still wait (alert cards).
+router.get("/handoff-alerts", requirePermission("conversation:write"), getHandoffAlerts);
 router.post("/", requirePermission("conversation:write"), createOrGetConversation);
 router.get("/:id/messages", requirePermission("conversation:read"), getConversationMessages);
 router.get("/:id/profile", requirePermission("conversation:read"), getConversationProfile);
