@@ -3,7 +3,7 @@
 // the call center as a contact list, ready for a follow-up campaign.
 // { dryRun: true } only counts them; else { name } creates the list.
 // Who counts is decided in campaignClicks.js, the same as the export's
-// "Clicked, no call center" sheet. Opted-out people are left out of the list.
+// "Flow only (browsed)" column. Opted-out people are left out of the list.
 
 const prisma = require("../../config/prisma");
 const AppError = require("../../utils/AppError");

@@ -1,13 +1,14 @@
 // The Supervision tabs "Just browsed" and "Asked for an agent": chats where the
-// patient tapped our buttons, split by whether they wanted a person.
+// patient used our buttons or flows, split by whether they wanted a person.
 //
 // Judged on their latest visit: from the last campaign that reached them before
-// their latest tap (or the start of the flow they tapped in), until now. Older
+// their latest tap or hand-over (or the start of that flow), until now. Older
 // visits don't count, so someone who asked for an agent in spring and only
 // looked around this week is "just browsed".
 //
 //   asked_agent  tapped a button that leads straight to a "Hand to agent" step,
-//                or a flow (that step, the message limit) or the AI handed them over
+//                or a flow (that step, the message limit) or the AI handed them
+//                over, also when they only typed and tapped nothing
 //   browsed      none of that, and no staff member wrote to them either
 //
 // Someone staff wrote to who never asked is in neither. Same rules as the
@@ -40,16 +41,24 @@ async function clickGroupIds(group) {
   const { titles, team } = await allTitles();
   if (titles.length === 0) return [];
   const rows = await prisma.$queryRaw`
-    WITH tap AS (
-      SELECT m."conversationId", m."createdAt", btrim(lower(m.content)) = ANY(${team}::text[]) AS team
+    WITH sign AS (
+      -- Every tap, and every time a flow or the AI handed the patient over.
+      SELECT m."conversationId", m."createdAt" AS at, btrim(lower(m.content)) = ANY(${team}::text[]) AS team
       FROM "Message" m
       WHERE m."senderType" = 'CUSTOMER' AND btrim(lower(m.content)) = ANY(${titles}::text[])
+      UNION ALL
+      SELECT fr."conversationId", (step->>'at')::timestamp, true
+      FROM "FlowRun" fr
+      CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(fr.data->'path') = 'array' THEN fr.data->'path' ELSE '[]'::jsonb END) step
+      WHERE step->>'handedOffTo' IS NOT NULL OR step->>'limit' = 'true'
+      UNION ALL
+      SELECT id, "aiHandedOffAt", true FROM "Conversation" WHERE "aiHandedOffAt" IS NOT NULL
     ),
     latest AS (
-      SELECT "conversationId", MAX("createdAt") AS at FROM tap GROUP BY "conversationId"
+      SELECT "conversationId", MAX(at) AS at FROM sign GROUP BY "conversationId"
     ),
     visit AS (
-      SELECT c.id, c."aiHandedOffAt", COALESCE(
+      SELECT c.id, COALESCE(
         (SELECT MAX(r."sentAt")
            FROM "CampaignRecipient" r JOIN "Campaign" ca ON ca.id = r."campaignId"
           WHERE r."customerId" = c."customerId" AND ca."whatsappNumberId" = c."whatsappNumberId" AND r."sentAt" <= l.at),
@@ -58,16 +67,7 @@ async function clickGroupIds(group) {
       FROM latest l JOIN "Conversation" c ON c.id = l."conversationId"
     )
     SELECT v.id,
-      (
-        COALESCE(v."aiHandedOffAt" >= v.since, false)
-        OR EXISTS (SELECT 1 FROM tap t WHERE t."conversationId" = v.id AND t.team AND t."createdAt" >= v.since)
-        OR EXISTS (
-          SELECT 1 FROM "FlowRun" fr
-          CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(fr.data->'path') = 'array' THEN fr.data->'path' ELSE '[]'::jsonb END) step
-          WHERE fr."conversationId" = v.id
-            AND (step->>'handedOffTo' IS NOT NULL OR step->>'limit' = 'true')
-            AND (step->>'at')::timestamp >= v.since)
-      ) AS asked,
+      EXISTS (SELECT 1 FROM sign s WHERE s."conversationId" = v.id AND s.team AND s.at >= v.since) AS asked,
       EXISTS (
         SELECT 1 FROM "Message" m
         WHERE m."conversationId" = v.id AND m."senderType" = 'AGENT' AND m."senderId" IS NOT NULL

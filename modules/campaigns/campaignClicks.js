@@ -2,10 +2,17 @@
 // Used by the Excel export and by "Save clickers" (campaignClickedList.js), so
 // both always agree.
 //
+// Everyone who clicked is one of three (someone who only typed can be the first
+// one too, when the flow hands them over):
+//   - asked for an agent: tapped a button that leads to the team, or the flow
+//     (its "Hand to agent" step, the message limit) or the AI handed them over;
+//   - just browsed: never went to the call center (below);
+//   - the rest: never asked, but a staff member wrote to them.
+//
 // "Went to the call center", at any time since the campaign reached them:
 //   - tapped a button that leads straight to a "Hand to agent" step; or
 //   - their run of the campaign's flow was handed to the team (that step, the
-//     message limit, or an agent taking over); or
+//     message limit, or an agent taking over), or the AI handed them over; or
 //   - a staff member wrote to them on this line.
 
 const prisma = require("../../config/prisma");
@@ -73,6 +80,10 @@ function teamTitles(flowGraph) {
   return toTeam;
 }
 
+// Did the flow itself hand this run to the team? (An agent replying by hand
+// also ends a run as HANDED_OFF, without either of these steps.)
+const flowHandedOver = (run) => (Array.isArray(run.data?.path) ? run.data.path : []).some((p) => p?.handedOffTo || p?.limit);
+
 /**
  * @param campaign needs id, template { buttons, cards } and flow { graph } | null
  * @param period   { gte, lt } counts taps and replies only inside it; the
@@ -80,14 +91,15 @@ function teamTitles(flowGraph) {
  * @returns {
  *   replies:  Map recipientId → messages they wrote (in the period),
  *   taps:     Map recipientId → { first, list: [titles in order] },
+ *   askedForAgent:    ({ recipientId, customerId }) → boolean,
  *   wentToCallCenter: ({ recipientId, customerId }) → boolean,
  * }
  */
 async function campaignClicks(campaign, numberId, period = null) {
-  const [written, handedOff, answered] = await Promise.all([
+  const [written, handedOff, answered, handedByAi] = await Promise.all([
     // Everything they wrote back (every tap in the flow too), not just the first reply.
     campaignReplyMessages(campaign.id, numberId, null),
-    prisma.flowRun.findMany({ where: { campaignId: campaign.id, status: "HANDED_OFF" }, select: { customerId: true } }),
+    prisma.flowRun.findMany({ where: { campaignId: campaign.id, status: "HANDED_OFF" }, select: { customerId: true, data: true } }),
     prisma.$queryRaw`
       SELECT DISTINCT r.id AS "recipientId"
       FROM "CampaignRecipient" r
@@ -97,17 +109,24 @@ async function campaignClicks(campaign, numberId, period = null) {
         AND m.status IS DISTINCT FROM 'FAILED'
         AND m."createdAt" >= r."sentAt"
       WHERE r."campaignId" = ${campaign.id} AND r."sentAt" IS NOT NULL`,
+    prisma.$queryRaw`
+      SELECT r.id AS "recipientId"
+      FROM "CampaignRecipient" r
+      JOIN "Conversation" c ON c."customerId" = r."customerId" AND c."whatsappNumberId" = ${numberId}
+      WHERE r."campaignId" = ${campaign.id} AND c."aiHandedOffAt" >= r."sentAt"`,
   ]);
 
   const titles = tapTitles(campaign.template, campaign.flow?.graph);
   const team = teamTitles(campaign.flow?.graph);
-  const askedForTeam = new Set(answered.map((r) => r.recipientId));
+  const wantedTeam = new Set(handedByAi.map((r) => r.recipientId));
+  const writtenTo = new Set(answered.map((r) => r.recipientId));
   const handedCustomers = new Set(handedOff.map((r) => r.customerId));
+  const handedByFlow = new Set(handedOff.filter(flowHandedOver).map((r) => r.customerId));
   const replies = new Map();
   const taps = new Map();
   for (const m of written) {
     const text = String(m.content || "").trim();
-    if (team.has(norm(text))) askedForTeam.add(m.recipientId);
+    if (team.has(norm(text))) wantedTeam.add(m.recipientId);
     if (period && (m.createdAt < period.gte || m.createdAt >= period.lt)) continue;
     replies.set(m.recipientId, (replies.get(m.recipientId) || 0) + 1);
     if (!titles.has(norm(text))) continue;
@@ -118,7 +137,8 @@ async function campaignClicks(campaign, numberId, period = null) {
   return {
     replies,
     taps,
-    wentToCallCenter: ({ recipientId, customerId }) => askedForTeam.has(recipientId) || handedCustomers.has(customerId),
+    askedForAgent: ({ recipientId, customerId }) => wantedTeam.has(recipientId) || handedByFlow.has(customerId),
+    wentToCallCenter: ({ recipientId, customerId }) => wantedTeam.has(recipientId) || writtenTo.has(recipientId) || handedCustomers.has(customerId),
   };
 }
 

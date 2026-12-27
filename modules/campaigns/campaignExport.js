@@ -119,6 +119,7 @@ const exportCampaign = async (req, res, next) => {
         firstClickAt: taps ? taps.first : null,
         clicks: taps ? taps.list.length : 0,
         buttonsTapped: taps ? taps.list.join(" → ").slice(0, 1000) : "",
+        askedForAgent: clicks.askedForAgent({ recipientId: r.id, customerId: r.customer.id }),
         callCenter: clicks.wentToCallCenter({ recipientId: r.id, customerId: r.customer.id }),
         tags: (r.customer.tags || []).join(", "),
         outcome: GROUP_LABEL[group] || group,
