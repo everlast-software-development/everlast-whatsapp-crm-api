@@ -6,7 +6,7 @@
 const prisma = require("../../config/prisma");
 const AppError = require("../../utils/AppError");
 const { periodOf, dubaiDay, dayStart, DAY_MS, campaignReplyMessages } = require("./campaignPeriod");
-const { tapTitles, norm } = require("./campaignExport");
+const { tapTitles, norm } = require("./campaignClicks");
 
 const MAX_DAYS = 366;
 

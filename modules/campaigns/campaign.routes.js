@@ -5,6 +5,7 @@ const { resolveNumber } = require("../../middleware/whatsappNumber");
 const { getResendOptions, resendCampaign } = require("./campaignResend");
 const { exportCampaign } = require("./campaignExport");
 const { getCampaignActivity } = require("./campaignActivity");
+const { saveClickedList } = require("./campaignClickedList");
 const {
   getCampaigns,
   getActiveCampaignProgress,
@@ -87,6 +88,8 @@ router.post("/", requirePermission("campaign:write"), createCampaign);
 // Everything about one campaign, one row per recipient (campaignExport.js).
 router.get("/:id/export", requirePermission("campaign:read"), exportCampaign);
 router.get("/:id/activity", requirePermission("campaign:read"), getCampaignActivity);
+// People who clicked but never went to the call center, as a contact list.
+router.post("/:id/clicked-list", requirePermission("campaign:read"), requirePermission("list:write"), saveClickedList);
 // Resend: a new DRAFT built from a finished campaign's results (campaignResend.js).
 router.get("/:id/resend-options", requirePermission("campaign:write"), getResendOptions);
 router.post("/:id/resend", requirePermission("campaign:write"), resendCampaign);

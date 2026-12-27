@@ -9,7 +9,8 @@ const prisma = require("../../config/prisma");
 const AppError = require("../../utils/AppError");
 const { roleHasPermission } = require("../../config/permissions");
 const { groupOf } = require("./campaignResend");
-const { periodOf, campaignReplyMessages } = require("./campaignPeriod");
+const { periodOf } = require("./campaignPeriod");
+const { campaignClicks } = require("./campaignClicks");
 
 const GROUP_LABEL = {
   replied: "Replied",
@@ -36,31 +37,6 @@ function replyText(m) {
     } catch {}
   }
   return (c || `[${String(m.messageType || "message").toLowerCase()}]`).slice(0, 500);
-}
-
-// Every tappable title the patient could have pressed: the template's quick
-// replies (and carousel card buttons) plus every button, list row and card
-// button in the campaign's flow. Link buttons are left out — WhatsApp doesn't
-// tell us when a link is opened. A tap arrives as a message whose text is the
-// title, so a reply matching one of these is counted as a click.
-const norm = (s) => String(s || "").trim().toLowerCase();
-function tapTitles(template, flowGraph) {
-  const titles = new Set();
-  const addButtons = (list) => {
-    for (const b of Array.isArray(list) ? list : []) {
-      if (b && b.title && String(b.type || "").toUpperCase() !== "URL" && !b.url) titles.add(norm(b.title));
-    }
-  };
-  addButtons(template?.buttons);
-  for (const c of Array.isArray(template?.cards) ? template.cards : []) addButtons(c?.buttons);
-  for (const n of Array.isArray(flowGraph?.nodes) ? flowGraph.nodes : []) {
-    const d = n?.data || {};
-    addButtons(d.buttons);
-    for (const r of Array.isArray(d.rows) ? d.rows : []) if (r?.title) titles.add(norm(r.title));
-    for (const c of Array.isArray(d.cards) ? d.cards : []) addButtons(c?.buttons);
-  }
-  titles.delete("");
-  return titles;
 }
 
 // A flow's answers as "variable: value; …".
@@ -122,40 +98,28 @@ const exportCampaign = async (req, res, next) => {
     ]);
     const runByCustomer = new Map(runs.map((r) => [r.customerId, r])); // the latest run wins
 
-    // Button taps: replies whose text is one of our button / list titles.
-    // Only the titles are exported (our own wording), never typed text.
-    const titles = tapTitles(campaign.template, campaign.flow?.graph);
-    const tapsByRecipient = new Map();
-    // Replies inside the period, per recipient.
-    // Everything they wrote back (every tap in the flow too), not just the
-    // first reply, inside the period when there is one.
-    const periodReplies = new Map();
-    const written = await campaignReplyMessages(id, numberId, period);
-    for (const m of written) {
-      periodReplies.set(m.recipientId, (periodReplies.get(m.recipientId) || 0) + 1);
-      const t = String(m.content || "").trim();
-      if (!titles.has(norm(t))) continue;
-      const cur = tapsByRecipient.get(m.recipientId) || { first: m.createdAt, list: [] };
-      cur.list.push(t);
-      tapsByRecipient.set(m.recipientId, cur);
-    }
+    // Taps, everything they wrote back, and who went to the call center
+    // (campaignClicks.js). Only button titles are exported (our own wording),
+    // never typed text.
+    const clicks = await campaignClicks(campaign, numberId, period);
 
     const rows = recipients.map((r) => {
       const group = groupOf(r);
       const run = runByCustomer.get(r.customer.id);
       const firstReply = canReadChats ? r.replies?.[0] : null;
-      const taps = tapsByRecipient.get(r.id);
+      const taps = clicks.taps.get(r.id);
       const code = r.message?.errorCode ?? (String(r.error || "").match(/Meta error (\d+)/)?.[1] ? Number(String(r.error).match(/Meta error (\d+)/)[1]) : null);
       return {
         customerId: r.customer.id,
         name: r.customer.name || "",
         phone: r.customer.phone,
         chartNumber: r.customer.chartNumber || "",
-        repliesInPeriod: period ? periodReplies.get(r.id) || 0 : null,
+        repliesInPeriod: period ? clicks.replies.get(r.id) || 0 : null,
         clicked: !!taps,
         firstClickAt: taps ? taps.first : null,
         clicks: taps ? taps.list.length : 0,
         buttonsTapped: taps ? taps.list.join(" → ").slice(0, 1000) : "",
+        callCenter: clicks.wentToCallCenter({ recipientId: r.id, customerId: r.customer.id }),
         tags: (r.customer.tags || []).join(", "),
         outcome: GROUP_LABEL[group] || group,
         sendStatus: r.status,
@@ -214,4 +178,4 @@ const exportCampaign = async (req, res, next) => {
   }
 };
 
-module.exports = { exportCampaign, tapTitles, norm };
+module.exports = { exportCampaign };

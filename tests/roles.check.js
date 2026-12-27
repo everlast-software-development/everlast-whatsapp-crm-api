@@ -77,6 +77,7 @@ const ENDPOINTS = [
   ["GET", `/api/campaigns/${NOPE}/export`, "campaign:read"],
   ["GET", `/api/campaigns/${NOPE}/resend-options`, "campaign:write"],
   ["POST", `/api/campaigns/${NOPE}/resend`, "campaign:write"],
+  ["POST", `/api/campaigns/${NOPE}/clicked-list`, "list:write"],
   ["POST", `/api/campaigns/${NOPE}/submit`, "campaign:write"],
   ["POST", `/api/campaigns/${NOPE}/refresh-audience`, "campaign:write"],
   ["POST", "/api/campaigns/test-send", "campaign:write"],
