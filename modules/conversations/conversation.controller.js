@@ -570,15 +570,24 @@ const changeConversationStatus = async (req, res, next) => {
 
     const conversation = await prisma.conversation.update({
       where: { id: conversationId },
-      // Resolving closes the matter: nobody is "waiting" on a resolved chat.
-      data: { status, ...(status === "RESOLVED" ? { awaitingReplySince: null, handedOffAt: null } : {}) },
+      // Resolving closes the matter: nobody is "waiting" on a resolved chat, and
+      // nobody owns it. If the patient writes again it is given out like a new
+      // chat (not kept from its last owner: they finished it, they didn't give it back).
+      data: {
+        status,
+        ...(status === "RESOLVED"
+          ? { awaitingReplySince: null, handedOffAt: null, assignedAgentId: null, assignedAt: null, assignedAuto: false }
+          : {}),
+      },
       include: {
         customer: { select: { name: true, phone: true } },
         assignedAgent: { select: ASSIGNEE_SELECT },
       },
     });
 
+    const unassigned = owner.assignedAgentId !== null && conversation.assignedAgentId === null;
     emitToNumber(req.numberId, "conversation.status_changed", { conversationId, status });
+    if (unassigned) emitToNumber(req.numberId, "conversation.assigned", { conversationId, agentId: null, agentUsername: null });
     // So list views re-evaluate — a resolved chat leaves the Unassigned queue.
     emitToNumber(req.numberId, "conversation.updated", { conversationId });
 
@@ -587,7 +596,11 @@ const changeConversationStatus = async (req, res, next) => {
       actor: req.user,
       targetType: "conversation",
       targetId: conversationId,
-      details: { status, previousStatus: owner.status },
+      details: {
+        status,
+        previousStatus: owner.status,
+        ...(unassigned ? { previousAgentId: owner.assignedAgentId, previousAgentUsername: owner.assignedAgent?.username || null } : {}),
+      },
     });
 
     res.status(200).json({ success: true, data: conversation });

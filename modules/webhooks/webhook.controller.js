@@ -820,8 +820,10 @@ const processChangePayload = async (body) => {
     // (Not interested / No answer / Booked) would only be stale. Any message
     // counts, a STOP keyword included: opt-out is recorded above, separately.
     const clearingOutcome = Boolean(conversation.outcome || conversation.followUpAt);
-    // A reopened chat goes back to its owner when they're online; when they
-    // aren't, it returns to Unassigned so an online agent gets it (below).
+    // Resolving a chat unassigns it, so a reopened one is normally given out
+    // like a new chat. If it still has an owner (someone wrote in it after it
+    // was resolved) it goes back to them when they're online; when they aren't,
+    // it returns to Unassigned so an online agent gets it (below).
     let ownerAway = false;
     const previousOwnerId = conversation.assignedAgentId;
     if (reopening && previousOwnerId) {

@@ -132,6 +132,7 @@ async function main() {
     check("a supervisor sets a follow-up on Sara's chat", r.code === 200, String(code(r)));
     r = await closeChat(lead, id);
     check("a supervisor closes Sara's chat", r.code === 200, String(code(r)));
+    check("…and a resolved chat has no owner", (await owner(id)) === null, String(await owner(id)));
     await setOwner(id, sara.id);
     r = await assign(admin, id, omar.id);
     check("an admin reassigns any chat", r.code === 200 && (await owner(id)) === omar.id, String(code(r)));
