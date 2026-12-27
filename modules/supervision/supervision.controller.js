@@ -3,6 +3,7 @@ const prisma = require("../../config/prisma");
 const AppError = require("../../utils/AppError");
 const { workingMinutesBetween } = require("../../utils/workingTime");
 const { getQuietHoursConfig, localMinuteOfDay } = require("../../utils/quietHours");
+const { CLICK_FILTERS, clickGroupIds } = require("./clickGroups");
 
 // The Supervision page: how every agent and every chat is doing, across all
 // WhatsApp numbers (a supervisor manages the whole team, whichever line a
@@ -214,11 +215,11 @@ const getOverview = async (req, res, next) => {
 };
 
 // ─── GET /api/supervision/conversations ─────────────────────────────────────
-// ?filter= waiting | unread | cold | halfway | follow_up | all
+// ?filter= waiting | unread | cold | halfway | browsed | asked_agent | follow_up | all
 // &agentId= <id> | unassigned   &numberId=   &search=   &page=
 // One row per PATIENT: if they match on two lines, the newest chat is the row
 // and the others ride along in `otherChats`. Pages count patients.
-const FILTERS = ["waiting", "unread", "cold", "halfway", "follow_up", "all"];
+const FILTERS = ["waiting", "unread", "cold", "halfway", ...CLICK_FILTERS, "follow_up", "all"];
 
 const getConversations = async (req, res, next) => {
   try {
@@ -267,6 +268,8 @@ const getConversations = async (req, res, next) => {
         .map((r) => r.conversationId);
       where.id = { in: ids };
       where.OR = [{ outcome: null }, { outcome: "FOLLOW_UP" }];
+    } else if (CLICK_FILTERS.includes(filter)) {
+      where.id = { in: await clickGroupIds(filter) };
     }
 
     const matching = await prisma.conversation.findMany({ where, orderBy, select: { id: true, customerId: true }, take: 5000 });
