@@ -109,7 +109,8 @@ const ENDPOINTS = [
   ["GET", "/api/supervision/report", "team:supervise"],
   ["GET", "/api/supervision/report/transcripts", "team:supervise"],
   ["GET", "/api/supervision/reports/team", "team:supervise"],
-  ["GET", "/api/supervision/reports/campaigns", "team:supervise"],
+  ["GET", "/api/supervision/reports/campaigns", ["team:supervise", "campaign:read"]],
+  ["GET", "/api/supervision/filter-options", "team:supervise"],
   ["GET", "/api/supervision/reports/chats", "team:supervise"],
   // chat outcome + notes
   ["PUT", `/api/conversations/${NOPE}/outcome`, "conversation:write"],
@@ -142,7 +143,11 @@ const ENDPOINTS = [
   ["POST", `/api/templates/conversations/${NOPE}/send-template`, "message:send"],
   // inbox
   ["GET", "/api/conversations", "conversation:read"],
-  ["GET", "/api/conversations?view=unassigned", "conversation:read"],
+  ["GET", "/api/conversations?view=browsing", "conversation:read"],
+  ["GET", "/api/conversations/filter-options?view=waiting", "conversation:read"],
+  ["GET", `/api/conversations/${NOPE}/journey`, "conversation:read"],
+  ["GET", `/api/conversations/${NOPE}`, "conversation:read"],
+  ["POST", "/api/conversations/resolve", "conversation:write"],
   ["GET", "/api/conversations/counts", "conversation:read"],
   ["GET", `/api/conversations/${NOPE}/messages`, "conversation:read"],
   ["POST", "/api/conversations", "conversation:write"],
@@ -176,6 +181,7 @@ const ENDPOINTS = [
   ["DELETE", `/api/users/${NOPE}`, "user:write"],
   // whatsapp
   ["GET", "/api/whatsapp/my-numbers", "number:read"],
+  ["GET", "/api/whatsapp/numbers", "number:health"],
 ];
 
 let pass = 0, fail = 0;
@@ -256,7 +262,8 @@ async function main() {
       const row = [];
       let rowOk = true;
       for (const role of ROLES) {
-        const expected = roleHasPermission(role, perm);
+        // A list means the endpoint needs every one of them.
+        const expected = [].concat(perm).every((p) => roleHasPermission(role, p));
         const status = await request(port, method, urlPath, tokens[role]);
         const allowed = status !== 403;
         const ok = allowed === expected;
@@ -267,7 +274,7 @@ async function main() {
         row.push(`${role.slice(0, 4)}:${allowed ? "✓" : "✗"}${ok ? "" : "!"}`);
       }
       if (rowOk) pass++; else fail++;
-      console.log(`${rowOk ? G + "PASS" : R + "FAIL"}${RESET} ${method.padEnd(6)} ${urlPath.padEnd(48)} ${D}${perm.padEnd(20)} ${row.join("  ")}${RESET}`);
+      console.log(`${rowOk ? G + "PASS" : R + "FAIL"}${RESET} ${method.padEnd(6)} ${urlPath.padEnd(48)} ${D}${[].concat(perm).join("+").padEnd(20)} ${row.join("  ")}${RESET}`);
     }
 
     for (const [method, urlPath] of REMOVED) {

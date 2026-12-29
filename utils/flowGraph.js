@@ -280,7 +280,6 @@ function validateGraph(input) {
         break;
       }
       case "assign": {
-        data.agentId = Number.isInteger(d.agentId) ? d.agentId : null;
         data.text = str(d.text) || undefined;
         break;
       }

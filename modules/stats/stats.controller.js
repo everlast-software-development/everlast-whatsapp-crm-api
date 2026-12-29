@@ -1,4 +1,5 @@
 const prisma = require("../../config/prisma");
+const places = require("../../utils/chatPlaces");
 const { Prisma } = require("@prisma/client");
 const { startOfLocalDay } = require("../supervision/supervision.controller");
 const { roleHasPermission } = require("../../config/permissions");
@@ -38,9 +39,8 @@ const getOverview = async (req, res, next) => {
       prisma.message.count({ where: { createdAt: { gte: todayStart }, ...messageWhere(req) } }),
       prisma.message.count({ where: { createdAt: { gte: sevenDaysAgo }, ...messageWhere(req) } }),
       prisma.conversation.groupBy({ by: ["status"], where: conversationWhere(req), _count: { id: true } }),
-      prisma.conversation.count({
-        where: { assignedAgentId: null, status: { not: "RESOLVED" }, ...conversationWhere(req) },
-      }),
+      // Patients waiting with nobody on their chat: the inbox's Waiting tab.
+      prisma.conversation.count({ where: { ...conversationWhere(req), ...places.waiting() } }),
       // Customer and agent figures stay GLOBAL. A customer is one person
       // regardless of which line they wrote to, and agent presence is not a
       // property of a phone number. The response's `meta.scope` is what lets the
@@ -52,7 +52,7 @@ const getOverview = async (req, res, next) => {
       prisma.conversation.aggregate({ where: conversationWhere(req), _sum: { unreadCount: true } }),
       // Chats with anything unread — what the Inbox badge shows, like WhatsApp
       // (one chat with five new messages is one, not five).
-      prisma.conversation.count({ where: { ...conversationWhere(req), unreadCount: { gt: 0 } } }),
+      prisma.conversation.count({ where: { ...conversationWhere(req), ...places.UNREAD } }),
     ]);
 
     const conv = { OPEN: 0, PENDING: 0, RESOLVED: 0 };

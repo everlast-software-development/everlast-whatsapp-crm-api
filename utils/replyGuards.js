@@ -35,7 +35,8 @@ const isClientIdRace = (err, clientMessageId) =>
   Boolean(clientMessageId) && err?.code === "P2002" && String(err?.meta?.target || "").includes("clientMessageId");
 
 // ── Replying in a colleague's chat ──────────────────────────────────────────
-// Allowed — people cover for each other — but never by accident: the sender
+// Allowed for supervisors and admins, and for agents while the owner is away
+// (utils/sendGate.js has the whole rule) — but never by accident: the sender
 // must confirm they mean to reply in a chat someone else owns. The browser asks
 // first; this is the check that also catches a screen that was out of date.
 function assertMayReply(conversation, user, confirmed) {

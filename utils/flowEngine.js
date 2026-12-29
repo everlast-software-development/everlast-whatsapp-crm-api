@@ -19,13 +19,11 @@
 // recorded on the run, not thrown.
 
 const prisma = require("../config/prisma");
-const { autoAssign } = require("./autoAssign");
 const numbers = require("./whatsappNumbers");
 const { sendWhatsAppMessage, sendTypingIndicator } = require("./whatsappClient");
 const { emitToNumber, emitToNumberStaff } = require("./socket");
 const { handedToTeam } = require("./followUp");
 const { saveHandoffAlert } = require("./handoffAlert");
-const { isAssignable } = require("./conversationAssignment");
 const logAudit = require("./audit");
 const { logError } = require("./errorLog");
 const { nextNodeId, nodeById } = require("./flowGraph");
@@ -260,13 +258,13 @@ async function sendBot(ctx, { kind, text, mediaType, mediaUrl, footer, header, b
   }
 
   const preview = prebuilt ? prebuilt.preview : kind === "list" || kind === "cards" || (buttons && buttons.length) ? text : content;
-  // The bot answered, so the patient isn't waiting for a person — unless they
-  // already asked for the team (handedOffAt): browsing the menus meanwhile
-  // doesn't take them out of Waiting.
+  // The bot answered, so the patient isn't waiting for a person: they are
+  // browsing (utils/chatPlaces.js) — unless they already asked for the team
+  // (handedOffAt): tapping the menus meanwhile doesn't take them out of Waiting.
   const handedOff = (await prisma.conversation.findUnique({ where: { id: conversation.id }, select: { handedOffAt: true } }))?.handedOffAt;
   await prisma.conversation.update({
     where: { id: conversation.id },
-    data: { lastMessage: preview, lastMessageAt: new Date(), lastSenderType: "BOT", ...(handedOff ? {} : { awaitingReplySince: null }) },
+    data: { lastMessage: preview, lastMessageAt: new Date(), lastSenderType: "BOT", ...(handedOff ? {} : { awaitingReplySince: null, browsingAt: new Date() }) },
   });
   emitToNumber(numberId, "message.created", { message, conversationId: conversation.id });
   emitToNumber(numberId, "conversation.updated", { conversationId: conversation.id });
@@ -280,40 +278,23 @@ async function sendBot(ctx, { kind, text, mediaType, mediaUrl, footer, header, b
 }
 
 /**
- * Hand a chat to the team: open it (assigned to `agent` when given), alert
- * every agent who can reply on the line ("flow.handoff", shown by the
- * frontend's HandoffNotifier) and start the patient's "waiting for a person"
- * clock. `alert` is merged into the event: who handed over and why (the
- * flow's name and the patient's interest). Used by the flow Assign step.
+ * Hand a chat to the team: the patient is waiting for a person from now on, and
+ * everyone who can reply on the line is alerted ("flow.handoff", shown by the
+ * frontend's HandoffNotifier). `alert` is merged into the event: who handed
+ * over and why (the flow's name and the patient's interest).
  *
- * No agent named: the chat's owner gets it; with no owner, it goes to the
- * next online agent (utils/autoAssign.js) so the team doesn't race for it, and
- * only with nobody online does the alert go to everyone.
+ * Nobody is given the chat: it sits in Waiting, and the first agent to write in
+ * it has it. One that already has an owner stays theirs.
  */
-async function handToTeam(ctx, { agent = null, alert = {} } = {}) {
-  const updated = await prisma.conversation.update({
+async function handToTeam(ctx, { alert = {} } = {}) {
+  const { assignedAgent: agent } = await prisma.conversation.update({
     where: { id: ctx.conversation.id },
-    // A flow's Assign step naming a person: theirs, like a hand assignment.
-    data: { status: "OPEN", handedOffAt: new Date(), ...(agent ? { assignedAgentId: agent.id, assignedAt: new Date(), assignedAuto: false } : {}) },
+    data: { status: "OPEN" },
     select: { assignedAgent: { select: { id: true, username: true } } },
   });
-  let announced = false;
-  if (!agent && updated.assignedAgent) {
-    agent = updated.assignedAgent;
-    announced = true; // already theirs
-  } else if (!agent) {
-    agent = await autoAssign(ctx.conversation.id, { reason: "flow hand-off", duringFlow: true, notify: false });
-    announced = Boolean(agent); // autoAssign told everyone who has it
-  }
   if (agent) require("./aiAssistant").stop(ctx.conversation.id, "a flow handed it to a person");
-  if (agent && !announced) {
-    emitToNumber(ctx.numberId, "conversation.assigned", {
-      conversationId: ctx.conversation.id, agentId: agent.id, agentUsername: agent.username,
-    });
-  }
-  emitToNumber(ctx.numberId, "conversation.updated", { conversationId: ctx.conversation.id });
-  // From now on the patient is waiting for a person.
   await handedToTeam(ctx.conversation.id);
+  emitToNumber(ctx.numberId, "conversation.updated", { conversationId: ctx.conversation.id });
   // Tell the team, wherever they are in the CRM, that a customer is waiting
   // for a person — with what they were looking at. Saved as well, for whoever
   // logs in later.
@@ -452,8 +433,8 @@ async function walk(ctx, run, graph, startNodeId) {
         // Flows saved before then can still contain it and can no longer be
         // re-saved with it, but a live campaign may walk into one. The patient
         // was about to choose a time, so a person takes over — exactly like a
-        // "Hand to agent" step with nobody chosen: the chat stays Unassigned
-        // and the whole team is alerted. Nothing is sent from the old step.
+        // "Hand to agent" step: the chat goes to Waiting and the whole team is
+        // alerted. Nothing is sent from the old step.
         const flowRow = await prisma.flow.findUnique({ where: { id: run.flowId }, select: { name: true } });
         await handToTeam(ctx, {
           alert: { flowName: flowRow?.name || "Flow", interest: data.answers.offer || data.answers.category || null },
@@ -482,14 +463,10 @@ async function walk(ctx, run, graph, startNodeId) {
       }
       case "assign": {
         if (d.text) await sendBot(ctx, { kind: "message", text: say(d.text) });
-        let agent = null;
-        if (d.agentId) {
-          const user = await prisma.user.findUnique({ where: { id: d.agentId } });
-          agent = isAssignable(user) ? user : null;
-        }
+        // Steps saved before 2026-12-29 may still name a person (d.agentId). It
+        // is ignored: chats are never given out, they wait for whoever answers.
         const flowRow = await prisma.flow.findUnique({ where: { id: run.flowId }, select: { name: true } });
         await handToTeam(ctx, {
-          agent,
           alert: { flowName: flowRow?.name || "Flow", interest: data.answers.offer || data.answers.category || null },
         });
         logAudit({
@@ -497,9 +474,9 @@ async function walk(ctx, run, graph, startNodeId) {
           actor: null,
           targetType: "conversation",
           targetId: ctx.conversation.id,
-          details: { flowRunId: run.id, flowId: run.flowId, agentId: agent?.id ?? null },
+          details: { flowRunId: run.id, flowId: run.flowId, agentId: null },
         });
-        data.path.push({ node: node.id, handedOffTo: agent?.username ?? "team", at: new Date().toISOString() });
+        data.path.push({ node: node.id, handedOffTo: "team", at: new Date().toISOString() });
         return finish(run, "HANDED_OFF", { data });
       }
       case "end": {
@@ -682,6 +659,16 @@ async function walkToLimit(ctx, run, graph, nodeId) {
   return finish(run, "HANDED_OFF", { data });
 }
 
+// The button the bot is about to answer, kept on the chat: what the inbox and
+// Supervision show as "Tapped: …" and "Interested in …".
+async function recordTap(conversationId, title, answers = {}) {
+  await prisma.conversation.update({
+    where: { id: conversationId },
+    data: { lastTap: title, lastTapAt: new Date(), interest: answers.offer || answers.category || null },
+    select: { id: true },
+  });
+}
+
 async function resumeFromTap(ctx, tapped, active) {
   const source =
     active && active.id === tapped.runId
@@ -731,6 +718,7 @@ async function resumeFromTap(ctx, tapped, active) {
     at: new Date().toISOString(),
   });
   run = await prisma.flowRun.update({ where: { id: run.id }, data: { data } });
+  await recordTap(ctx.conversation.id, choice.title, data.answers);
   return safeWalk(ctx, run, graph, nextNodeId(graph, node.id, choice.handle));
 }
 
@@ -797,6 +785,7 @@ function handleInbound({ numberId, customer, conversation, inbound, campaignRepl
         },
       });
       if (over) return walkToLimit(ctx, run, startMatch.flow.graph, over.nodeId);
+      await recordTap(conversation.id, startMatch.label);
       return safeWalk(ctx, run, startMatch.flow.graph, startMatch.nextNodeId);
     }
 

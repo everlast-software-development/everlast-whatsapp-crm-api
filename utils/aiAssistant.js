@@ -25,9 +25,8 @@
 // if they write again while the store is thinking, that answer isn't sent and
 // the new messages go in the next question.
 //
-// While the AI handles a chat, Conversation.aiActiveAt is set: automatic
-// assignment leaves it alone. At hand-over (the store says so, or fails) the
-// chat goes to an online agent with the store's summary.
+// While the AI handles a chat, Conversation.aiActiveAt is set. At hand-over
+// (the store says so, or fails) the chat goes to Waiting with the store's summary.
 // Every turn is recorded in AiReply. Never throws into message intake.
 
 const prisma = require("../config/prisma");
@@ -343,8 +342,8 @@ async function sendAnswer(conversationId, numberId, phone, data) {
   return sent[0];
 }
 
-// To the team: the AI stays quiet here for the quiet time, the waiting clock starts, and
-// the chat goes to an online agent (or waits in Unassigned) with the reason.
+// To the team: the AI stays quiet here for the quiet time, the patient goes to
+// Waiting, and everyone who can answer on the line is alerted with the reason.
 async function handOver(conversationId, numberId, summary) {
   await prisma.conversation.update({ where: { id: conversationId }, data: { aiActiveAt: null, aiHandedOffAt: new Date() } });
   await handedToTeam(conversationId);
@@ -355,23 +354,17 @@ async function handOver(conversationId, numberId, summary) {
       .catch(() => {});
   }
   emitToNumber(numberId, "conversation.updated", { conversationId });
-  const agent = await require("./autoAssign").autoAssign(conversationId, { reason: "AI hand-over", note: summary || null });
-  // Nobody to give it to (no agent online, or automatic assignment off): the
-  // whole team on the line is alerted instead — the alert flows raise — so a
-  // supervisor or admin can take it. It waits in Unassigned meanwhile.
-  if (!agent) {
-    const conv = await prisma.conversation.findUnique({ where: { id: conversationId }, select: { customer: { select: { name: true, phone: true } } } });
-    emitToNumberStaff(numberId, "flow.handoff", {
-      conversationId,
-      customerName: conv?.customer?.name || null,
-      customerPhone: conv?.customer?.phone || "",
-      agentId: null,
-      agentUsername: null,
-      flowName: "AI assistant",
-      interest: summary || null,
-      at,
-    });
-  }
+  const conv = await prisma.conversation.findUnique({ where: { id: conversationId }, select: { customer: { select: { name: true, phone: true } } } });
+  emitToNumberStaff(numberId, "flow.handoff", {
+    conversationId,
+    customerName: conv?.customer?.name || null,
+    customerPhone: conv?.customer?.phone || "",
+    agentId: null,
+    agentUsername: null,
+    flowName: "AI assistant",
+    interest: summary || null,
+    at,
+  });
 }
 
 // One message's text for the store: typed text and button taps; a photo's caption.
@@ -474,7 +467,7 @@ function flush(conversationId) {
 
 /**
  * A customer's message arrived (the webhook, after the flow engine had its say).
- * @returns true when the AI takes it (automatic assignment must wait), else false.
+ * @returns true when the AI takes it, else false (it waits for a person).
  */
 async function handleInbound({ numberId, conversation, customer, message, rawType, content, name, optIntent }) {
   try {

@@ -36,8 +36,6 @@ connectDB().then(async () => {
     startWebhookRecovery();
     startNumberQualityWatch();
     startFollowUpReminders();
-    // Chats that came in while nobody was online go out to agents once they are.
-    require("./utils/autoAssign").startBacklogSharing();
     // The daily appointment reminder (Automated messages; off until switched on).
     require("./utils/appointmentReminder").startReminderJob();
     // The road to Dok32 on Railway (Cloudflare service token; no-op elsewhere).

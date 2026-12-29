@@ -598,7 +598,7 @@ async function runCampaign(campaignId) {
         whatsappNumberId: numberId,
         // Not inbox work until the patient replies (that reopens it and
         // shows it — webhook.controller.js). Resolved keeps it out of every
-        // queue and of automatic assignment; hidden keeps it out of All.
+        // queue; hidden keeps it out of All.
         status: "RESOLVED",
         hiddenUntilReply: true,
         unreadCount: 0,

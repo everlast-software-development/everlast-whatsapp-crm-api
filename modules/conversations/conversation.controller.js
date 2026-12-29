@@ -1,41 +1,61 @@
 const prisma = require("../../config/prisma");
-const { rememberReleased } = require("../../utils/autoAssign");
 const AppError = require("../../utils/AppError");
 const { emitToNumber } = require("../../utils/socket");
 const logAudit = require("../../utils/audit");
 const { ASSIGNEE_SELECT, isAssignable, assertMayAssign, assertMayChangeChat } = require("../../utils/conversationAssignment");
 const numbers = require("../../utils/whatsappNumbers");
 const { openHandoffAlerts } = require("../../utils/handoffAlert");
+const places = require("../../utils/chatPlaces");
+const { patientJourney, JOURNEY_FIELDS } = require("../../utils/patientJourney");
 const { mayUseNumber } = require("../../middleware/whatsappNumber");
 const { windowState } = require("../../utils/messagingWindow");
 const { sendTypingIndicator } = require("../../utils/whatsappClient");
 
 const VALID_STATUSES = ["OPEN", "PENDING", "RESOLVED"];
 
-// The inbox's work queues. Each is a list of work still to do, so each leaves
-// out RESOLVED chats; "all" is the unfiltered list. Defined once, and used by
-// both the list and the tab counts, so a tab's number always matches what
-// clicking it shows.
-const NOT_RESOLVED = { status: { not: "RESOLVED" } };
+// The inbox's tabs. Where a chat belongs is decided in utils/chatPlaces.js,
+// shared with the Supervision page; the list and the tab counts both read this,
+// so a tab's number always matches what clicking it shows.
+const FOLLOW_UP_SET = { outcome: "FOLLOW_UP" };
 const VIEWS = {
+  // Everything, resolved included: what search looks through.
   all: () => ({}),
-  mine: (req) => ({ assignedAgentId: req.user.id, ...NOT_RESOLVED }),
-  unassigned: () => ({ assignedAgentId: null, ...NOT_RESOLVED }),
-  // Has at least one message that answers a campaign (see the attribution rule
-  // in modules/webhooks/webhook.controller.js).
-  campaign_replies: () => ({ messages: { some: { campaignRecipientId: { not: null } } }, ...NOT_RESOLVED }),
+  // Needs a person and nobody is there for them. Longest wait first.
+  waiting: places.waiting,
+  // Chats I own: those the patient is waiting in first, then the quiet ones. A
+  // quiet chat with a date set is in Follow-ups instead.
+  mine: (req) => ({
+    AND: [places.NOT_RESOLVED, { assignedAgentId: req.user.id }, { OR: [{ awaitingReplySince: { not: null } }, { outcome: null }, { NOT: FOLLOW_UP_SET }] }],
+  }),
+  // Only tapping buttons; the flow answers them.
+  browsing: (req) => places.browsing(req.numberId),
   // My follow-ups: chats I own (or set to Follow up), soonest due first.
-  follow_ups: (req) => ({ outcome: "FOLLOW_UP", OR: [{ assignedAgentId: req.user.id }, { assignedAgentId: null, outcomeById: req.user.id }] }),
-  // Patients waiting for a person: their last message has no reply from the
-  // team yet (a flow or bot answer stops the clock — utils/followUp.js).
-  // Longest wait first.
-  waiting: () => ({ awaitingReplySince: { not: null }, ...NOT_RESOLVED }),
+  follow_ups: (req) => ({ ...FOLLOW_UP_SET, OR: [{ assignedAgentId: req.user.id }, { assignedAgentId: null, outcomeById: req.user.id }] }),
   // Closed matters. A patient writing again reopens the chat.
-  resolved: () => ({ status: "RESOLVED" }),
+  resolved: places.resolved,
+  // Tabs removed on 2026-12-29, still asked for by pages opened before that.
+  unassigned: places.waiting,
+  campaign_replies: () => ({ AND: [places.NOT_RESOLVED, { lastCampaignId: { not: null } }] }),
 };
+// Postgres puts NULL first in a plain DESC sort — without `nulls: "last"`,
+// every conversation that never actually got a message (e.g. a campaign
+// recipient whose send failed before ever writing lastMessageAt) would rank
+// above every real, active conversation.
+const NEWEST = { lastMessageAt: { sort: "desc", nulls: "last" } };
+const LONGEST_WAIT = { awaitingReplySince: { sort: "asc", nulls: "last" } };
 const ORDER = {
+  waiting: [LONGEST_WAIT, { id: "asc" }],
+  mine: [LONGEST_WAIT, NEWEST],
+  browsing: [{ browsingAt: { sort: "desc", nulls: "last" } }, { id: "desc" }],
   follow_ups: { followUpAt: { sort: "asc", nulls: "last" } },
-  waiting: { awaitingReplySince: { sort: "asc", nulls: "last" } },
+};
+const VIEW_FILTERS = ["waiting", "browsing"];
+// What a row in the inbox shows besides the chat's own columns.
+const ROW = {
+  customer: { select: { name: true, phone: true } },
+  // status: a chat whose agent is offline says so.
+  assignedAgent: { select: { ...ASSIGNEE_SELECT, status: true } },
+  lastCampaign: { select: { id: true, name: true } },
 };
 
 const getAllConversations = async (req, res, next) => {
@@ -50,7 +70,9 @@ const getAllConversations = async (req, res, next) => {
     if (!VIEWS[view]) {
       return next(new AppError(`view must be one of: ${Object.keys(VIEWS).join(", ")}`, 400));
     }
-    const where = { whatsappNumberId: req.numberId, ...VIEWS[view](req) };
+    const where = { whatsappNumberId: req.numberId, AND: [await VIEWS[view](req)] };
+    // ?reason= &wait= &closing= &campaignId= &interest= &active= &canWrite=
+    if (VIEW_FILTERS.includes(view)) where.AND.push(...places.filterConditions(req.query));
     if (req.query.status) {
       if (!VALID_STATUSES.includes(req.query.status)) {
         return next(new AppError(`status must be one of: ${VALID_STATUSES.join(", ")}`, 400));
@@ -80,15 +102,8 @@ const getAllConversations = async (req, res, next) => {
     const [conversations, total] = await Promise.all([
       prisma.conversation.findMany({
         where,
-        include: {
-          customer: { select: { name: true, phone: true } },
-          assignedAgent: { select: ASSIGNEE_SELECT },
-        },
-        // Postgres puts NULL first in a plain DESC sort — without `nulls:
-        // "last"`, every conversation that never actually got a message
-        // (e.g. a campaign recipient whose send failed before ever writing
-        // lastMessageAt) would rank above every real, active conversation.
-        orderBy: ORDER[view] || { lastMessageAt: { sort: "desc", nulls: "last" } },
+        include: ROW,
+        orderBy: ORDER[view] || NEWEST,
         skip,
         take: limit,
       }),
@@ -105,21 +120,51 @@ const getAllConversations = async (req, res, next) => {
   }
 };
 
-// The numbers on the inbox's view tabs. One count per view, over the same
+// ─── GET /api/conversations/:id ─────────────────────────────────────────────
+// One chat, as a row of the list: the chat on screen may not be in the tab
+// that's open (opened from Contacts, an alert, or just moved to another tab).
+const getConversation = async (req, res, next) => {
+  try {
+    const conversation = await prisma.conversation.findUnique({ where: { id: parseInt(req.params.id) || 0 }, include: ROW });
+    if (!conversation || conversation.whatsappNumberId !== req.numberId) return next(new AppError("Conversation not found", 404));
+    res.status(200).json({ success: true, data: conversation });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// The numbers on the inbox's tabs. One count per tab, over the same
 // definitions the list uses.
 const getConversationCounts = async (req, res, next) => {
   try {
-    const entries = await Promise.all(
-      ["mine", "unassigned", "campaign_replies", "follow_ups", "waiting"].map(async (view) => [
-        view,
-        await prisma.conversation.count({ where: { whatsappNumberId: req.numberId, ...VIEWS[view](req) } }),
-      ]),
-    );
-    // Follow-ups that are due now (or overdue) — what the badge shows.
-    const followUpsDue = await prisma.conversation.count({
-      where: { whatsappNumberId: req.numberId, ...VIEWS.follow_ups(req), followUpAt: { lte: new Date() } },
+    const count = async (view, extra = {}) =>
+      prisma.conversation.count({ where: { whatsappNumberId: req.numberId, hiddenUntilReply: false, AND: [await VIEWS[view](req), extra] } });
+    const [waiting, mine, needsReply, browsing, followUps, followUpsDue] = await Promise.all([
+      count("waiting"),
+      count("mine"),
+      count("mine", { awaitingReplySince: { not: null } }),
+      count("browsing"),
+      count("follow_ups"),
+      // Due now (or overdue): what the badge shows.
+      count("follow_ups", { followUpAt: { lte: new Date() } }),
+    ]);
+    res.status(200).json({
+      success: true,
+      data: { waiting, mine, mine_needs_reply: needsReply, browsing, follow_ups: followUps, follow_ups_due: followUpsDue },
     });
-    res.status(200).json({ success: true, data: { ...Object.fromEntries(entries), follow_ups_due: followUpsDue } });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// ─── GET /api/conversations/filter-options?view=waiting|browsing ────────────
+// The campaigns and interests the chats on that tab have, for its filters.
+const getFilterOptions = async (req, res, next) => {
+  try {
+    const view = req.query.view;
+    if (!VIEW_FILTERS.includes(view)) return next(new AppError(`view must be one of: ${VIEW_FILTERS.join(", ")}`, 400));
+    const where = { whatsappNumberId: req.numberId, hiddenUntilReply: false, AND: [await VIEWS[view](req)] };
+    res.status(200).json({ success: true, data: await places.filterOptions(where) });
   } catch (err) {
     next(err);
   }
@@ -233,15 +278,15 @@ const getHandoffAlerts = async (req, res, next) => {
 
 // ─── GET /api/conversations/line-counts ─────────────────────────────────────
 // Every active line at once — so an agent sees that another line has unread
-// chats or waiting patients without switching to it.
+// chats or waiting patients without switching to it. People only browsing
+// aren't unread work.
 const getLineCounts = async (req, res, next) => {
   try {
-    const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
     const lines = (await numbers.getAll()).filter((l) => mayUseNumber(req.user, l));
     const ids = lines.map((l) => l.id);
     const [unread, waiting] = await Promise.all([
-      prisma.conversation.groupBy({ by: ["whatsappNumberId"], where: { whatsappNumberId: { in: ids }, unreadCount: { gt: 0 }, status: { not: "RESOLVED" } }, _count: { _all: true } }),
-      prisma.conversation.groupBy({ by: ["whatsappNumberId"], where: { whatsappNumberId: { in: ids }, awaitingReplySince: { gte: since }, status: { not: "RESOLVED" } }, _count: { _all: true } }),
+      prisma.conversation.groupBy({ by: ["whatsappNumberId"], where: { whatsappNumberId: { in: ids }, ...places.UNREAD }, _count: { _all: true } }),
+      prisma.conversation.groupBy({ by: ["whatsappNumberId"], where: { whatsappNumberId: { in: ids }, ...places.waiting() }, _count: { _all: true } }),
     ]);
     const m = (rows) => new Map(rows.map((r) => [r.whatsappNumberId, r._count._all]));
     const u = m(unread), w = m(waiting);
@@ -495,25 +540,22 @@ const assignConversation = async (req, res, next) => {
     // reassigning at the same moment — exactly one wins, the other is told.
     const { count } = await prisma.conversation.updateMany({
       where: { id: conversationId, assignedAgentId: existing.assignedAgentId },
-      // Given by a person: never taken back automatically.
-      data: { assignedAgentId: targetId, assignedAt: targetId ? new Date() : null, assignedAuto: false },
+      data: { assignedAgentId: targetId, assignedAt: targetId ? new Date() : null },
     });
     if (count === 0) {
       const now = await prisma.conversation.findUnique({ where: { id: conversationId }, select: { assignedAgent: { select: ASSIGNEE_SELECT } } });
       return next(changedUnderneath(now?.assignedAgent ?? null));
     }
     const conversation = await prisma.conversation.findUnique({ where: { id: conversationId }, include });
-    // Given back: it may go to the next online agent, but not back to them.
-    if (targetId === null) rememberReleased([conversationId], existing.assignedAgentId);
     // Given to a person: the store's AI stops in this chat.
-    else require("../../utils/aiAssistant").stop(conversationId, "assigned to a person");
+    if (targetId !== null) require("../../utils/aiAssistant").stop(conversationId, "assigned to a person");
 
     emitToNumber(req.numberId, "conversation.assigned", {
       conversationId,
       agentId: conversation.assignedAgentId,
       agentUsername: conversation.assignedAgent?.username || null,
     });
-    // So list views (Mine / Unassigned) re-evaluate whether this row still belongs.
+    // So the tabs re-evaluate whether this row still belongs.
     emitToNumber(req.numberId, "conversation.updated", { conversationId });
 
     logAudit({
@@ -538,6 +580,51 @@ const assignConversation = async (req, res, next) => {
   }
 };
 
+const STATUS_SELECT = {
+  id: true, whatsappNumberId: true, status: true, assignedAgentId: true, lastCustomerMessageAt: true,
+  assignedAgent: { select: ASSIGNEE_SELECT },
+};
+
+// Resolving closes the matter: nobody is "waiting" on a resolved chat, nobody
+// is browsing in it and nobody owns it. If the patient writes again it starts
+// fresh in Waiting (webhook.controller.js).
+const RESOLVED_DATA = {
+  awaitingReplySince: null, handedOffAt: null, browsingAt: null, reopenedAt: null,
+  assignedAgentId: null, assignedAt: null,
+};
+
+// Set a chat's status, tell the open screens, and record it. `chat`: STATUS_SELECT.
+async function applyStatus(chat, status, user) {
+  const conversationId = chat.id;
+  const conversation = await prisma.conversation.update({
+    where: { id: conversationId },
+    data: { status, ...(status === "RESOLVED" ? RESOLVED_DATA : {}) },
+    include: {
+      customer: { select: { name: true, phone: true } },
+      assignedAgent: { select: ASSIGNEE_SELECT },
+    },
+  });
+
+  const unassigned = chat.assignedAgentId !== null && conversation.assignedAgentId === null;
+  emitToNumber(chat.whatsappNumberId, "conversation.status_changed", { conversationId, status });
+  if (unassigned) emitToNumber(chat.whatsappNumberId, "conversation.assigned", { conversationId, agentId: null, agentUsername: null });
+  // So the tabs re-evaluate — a resolved chat leaves every work list.
+  emitToNumber(chat.whatsappNumberId, "conversation.updated", { conversationId });
+
+  logAudit({
+    action: "conversation.status_changed",
+    actor: user,
+    targetType: "conversation",
+    targetId: conversationId,
+    details: {
+      status,
+      previousStatus: chat.status,
+      ...(unassigned ? { previousAgentId: chat.assignedAgentId, previousAgentUsername: chat.assignedAgent?.username || null } : {}),
+    },
+  });
+  return conversation;
+}
+
 const changeConversationStatus = async (req, res, next) => {
   try {
     const conversationId = parseInt(req.params.id);
@@ -547,65 +634,64 @@ const changeConversationStatus = async (req, res, next) => {
       return next(new AppError(`Status must be one of: ${VALID_STATUSES.join(", ")}`, 400));
     }
 
-    const owner = await prisma.conversation.findUnique({
-      where: { id: conversationId },
-      select: { whatsappNumberId: true, status: true, assignedAgentId: true, assignedAgent: { select: ASSIGNEE_SELECT } },
-    });
-    if (!owner || owner.whatsappNumberId !== req.numberId) {
+    const chat = await prisma.conversation.findUnique({ where: { id: conversationId }, select: STATUS_SELECT });
+    if (!chat || chat.whatsappNumberId !== req.numberId) {
       return next(new AppError("Conversation not found", 404));
     }
     // Only the chat's owner (or a supervisor) closes or reopens it.
-    assertMayChangeChat(owner, req.user);
-
-    const include = {
-      customer: { select: { name: true, phone: true } },
-      assignedAgent: { select: ASSIGNEE_SELECT },
-    };
+    assertMayChangeChat(chat, req.user);
 
     // Setting the status it already has changes nothing: no emit, no audit.
-    if (owner.status === status) {
-      const unchanged = await prisma.conversation.findUnique({ where: { id: conversationId }, include });
+    if (chat.status === status) {
+      const unchanged = await prisma.conversation.findUnique({
+        where: { id: conversationId },
+        include: { customer: { select: { name: true, phone: true } }, assignedAgent: { select: ASSIGNEE_SELECT } },
+      });
       return res.status(200).json({ success: true, data: unchanged });
     }
 
-    const conversation = await prisma.conversation.update({
-      where: { id: conversationId },
-      // Resolving closes the matter: nobody is "waiting" on a resolved chat, and
-      // nobody owns it. If the patient writes again it is given out like a new
-      // chat (not kept from its last owner: they finished it, they didn't give it back).
-      data: {
-        status,
-        ...(status === "RESOLVED"
-          ? { awaitingReplySince: null, handedOffAt: null, assignedAgentId: null, assignedAt: null, assignedAuto: false }
-          : {}),
-      },
-      include: {
-        customer: { select: { name: true, phone: true } },
-        assignedAgent: { select: ASSIGNEE_SELECT },
-      },
-    });
-
-    const unassigned = owner.assignedAgentId !== null && conversation.assignedAgentId === null;
-    emitToNumber(req.numberId, "conversation.status_changed", { conversationId, status });
-    if (unassigned) emitToNumber(req.numberId, "conversation.assigned", { conversationId, agentId: null, agentUsername: null });
-    // So list views re-evaluate — a resolved chat leaves the Unassigned queue.
-    emitToNumber(req.numberId, "conversation.updated", { conversationId });
-
-    logAudit({
-      action: "conversation.status_changed",
-      actor: req.user,
-      targetType: "conversation",
-      targetId: conversationId,
-      details: {
-        status,
-        previousStatus: owner.status,
-        ...(unassigned ? { previousAgentId: owner.assignedAgentId, previousAgentUsername: owner.assignedAgent?.username || null } : {}),
-      },
-    });
-
-    res.status(200).json({ success: true, data: conversation });
+    res.status(200).json({ success: true, data: await applyStatus(chat, status, req.user) });
   } catch (err) {
     if (err.code === "P2025") return next(new AppError("Conversation not found", 404));
+    next(err);
+  }
+};
+
+// ─── POST /api/conversations/resolve ────────────────────────────────────────
+// Resolve the chats ticked in My chats.
+//   { chats: [{ id, lastCustomerMessageAt }] }
+// lastCustomerMessageAt is the patient's last message on the agent's screen: a
+// chat where they have written since is left open, so a new question is never
+// closed unread.
+const MAX_BULK_RESOLVE = 200;
+const resolveMany = async (req, res, next) => {
+  try {
+    const asked = Array.isArray(req.body?.chats) ? req.body.chats : [];
+    const seenAt = new Map(asked.map((c) => [Number(c?.id), c?.lastCustomerMessageAt ? new Date(c.lastCustomerMessageAt).getTime() : 0]));
+    const ids = [...seenAt.keys()].filter(Number.isInteger);
+    if (ids.length === 0) return next(new AppError("Choose the chats to resolve", 400));
+    if (ids.length > MAX_BULK_RESOLVE) return next(new AppError(`Resolve at most ${MAX_BULK_RESOLVE} chats at a time`, 400));
+
+    const chats = await prisma.conversation.findMany({ where: { id: { in: ids }, whatsappNumberId: req.numberId, ...places.NOT_RESOLVED }, select: STATUS_SELECT });
+    const resolved = [];
+    const wroteAgain = [];
+    const notYours = [];
+    for (const chat of chats) {
+      try {
+        assertMayChangeChat(chat, req.user);
+      } catch {
+        notYours.push(chat.id);
+        continue;
+      }
+      if ((chat.lastCustomerMessageAt?.getTime() ?? 0) > seenAt.get(chat.id)) {
+        wroteAgain.push(chat.id);
+        continue;
+      }
+      await applyStatus(chat, "RESOLVED", req.user);
+      resolved.push(chat.id);
+    }
+    res.status(200).json({ success: true, data: { resolved, wroteAgain, notYours } });
+  } catch (err) {
     next(err);
   }
 };
@@ -698,11 +784,28 @@ const getAiHandoff = async (req, res, next) => {
   }
 };
 
+// ─── GET /api/conversations/:id/journey ─────────────────────────────────────
+// The campaign, taps and answers that led to this chat, and when they asked for
+// an agent (utils/patientJourney.js). null when there is nothing to show.
+const getJourney = async (req, res, next) => {
+  try {
+    const conversation = await prisma.conversation.findUnique({ where: { id: parseInt(req.params.id) || 0 }, select: JOURNEY_FIELDS });
+    if (!conversation || conversation.whatsappNumberId !== req.numberId) return next(new AppError("Conversation not found", 404));
+    res.status(200).json({ success: true, data: await patientJourney(conversation) });
+  } catch (err) {
+    next(err);
+  }
+};
+
 module.exports = {
   getAiHandoff,
+  getJourney,
+  getFilterOptions,
+  resolveMany,
   getHandoffAlerts,
   getLineCounts,
   getAllConversations,
+  getConversation,
   getConversationCounts,
   getConversationMessages,
   markConversationRead,

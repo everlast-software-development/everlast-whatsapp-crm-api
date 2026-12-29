@@ -4,12 +4,16 @@ const requirePermission = require("../../middleware/permissions");
 const { resolveNumber } = require("../../middleware/whatsappNumber");
 const {
   getAllConversations,
+  getConversation,
   getConversationCounts,
   getConversationMessages,
   markConversationRead,
   sendConversationTyping,
   getConversationProfile,
   getAiHandoff,
+  getJourney,
+  getFilterOptions,
+  resolveMany,
   assignConversation,
   changeConversationStatus,
   createOrGetConversation,
@@ -25,15 +29,21 @@ router.use(protect, resolveNumber());
 
 router.get("/", requirePermission("conversation:read"), getAllConversations);
 router.get("/counts", requirePermission("conversation:read"), getConversationCounts);
+router.get("/filter-options", requirePermission("conversation:read"), getFilterOptions);
+// Resolve several chats at once (the ticked ones in My chats).
+router.post("/resolve", requirePermission("conversation:write"), resolveMany);
 // Unread / waiting on every line (for the line switcher).
 router.get("/line-counts", requirePermission("conversation:read"), getLineCounts);
 // Patients on any line who asked for a person and still wait (alert cards).
 router.get("/handoff-alerts", requirePermission("conversation:write"), getHandoffAlerts);
 router.post("/", requirePermission("conversation:write"), createOrGetConversation);
+router.get("/:id", requirePermission("conversation:read"), getConversation);
 router.get("/:id/messages", requirePermission("conversation:read"), getConversationMessages);
 router.get("/:id/profile", requirePermission("conversation:read"), getConversationProfile);
 // The store's AI's latest hand-over (banner at the top of the chat).
 router.get("/:id/ai-handoff", requirePermission("conversation:read"), getAiHandoff);
+// What the patient tapped and when they asked for an agent (top of the chat).
+router.get("/:id/journey", requirePermission("conversation:read"), getJourney);
 router.post("/:id/read", requirePermission("conversation:write"), markConversationRead);
 router.post("/:id/typing", requirePermission("conversation:write"), sendConversationTyping);
 router.put("/:id/assign", requirePermission("conversation:assign"), assignConversation);

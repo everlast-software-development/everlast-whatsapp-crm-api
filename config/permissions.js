@@ -62,11 +62,10 @@ const ALL_PERMISSIONS = [
   "campaign:control",
   // How patients went through a flow: the Responses tab and its run list
   // (GET /api/campaigns/flows/:id/runs), its CSV and the run counts. ADMIN,
-  // MARKETING, SUPERVISOR and DIRECTOR.
+  // MARKETING and DIRECTOR.
   "flow:results",
   // Seeing a flow's steps next to its responses without being able to edit
-  // them (campaign:write is the builder). DIRECTOR; a SUPERVISOR has
-  // flow:results without it, so the flow page shows them the responses only.
+  // them (campaign:write is the builder). DIRECTOR.
   "flow:steps",
   // Media
   "media:upload",
@@ -96,6 +95,9 @@ const ALL_PERMISSIONS = [
   "number:read",
   "number:use_any",
   "number:write",
+  // The Number Health page: each line's quality and sending limit at Meta. What
+  // campaigns run on, so it is marketing's. ADMIN, MARKETING and DIRECTOR.
+  "number:health",
   // Workspace settings (quiet hours, campaign safety limits). ADMIN only, via "*".
   "settings:write",
   // The Supervision page: every agent's chats, who is waiting, outcomes,
@@ -144,12 +146,13 @@ const ROLE_PERMISSIONS = {
     "user:read", // agent names for reporting filters; user:write stays ADMIN
     // No audit:read — the audit log is ADMIN only. No stats:team — marketing
     // sees campaign and audience results, never how individual staff perform.
-    "stats:read", "stats:marketing", "number:read", "number:use_any",
+    "stats:read", "stats:marketing", "number:read", "number:use_any", "number:health",
   ],
 
-  // An agent who also manages the agents. Everything an agent does, plus the
-  // Supervision page (all chats, waiting times, outcomes) and
-  // read-only campaign results and stats. Settings stay ADMIN-only.
+  // An agent who also manages the agents: the call center. Everything an agent
+  // does, plus the Supervision page (all chats, waiting times, outcomes) and
+  // the team's figures. No campaigns, flows or number health — those are
+  // marketing's (since 2026-12-29). Settings stay ADMIN-only.
   SUPERVISOR: [
     "conversation:read", "conversation:write", "conversation:assign",
     "message:send",
@@ -162,7 +165,6 @@ const ROLE_PERMISSIONS = {
     "number:read", "number:use_any",
     "team:supervise",
     "appointment:read",
-    "campaign:read", "flow:results",
     "stats:read", "stats:team",
   ],
 
@@ -178,7 +180,7 @@ const ROLE_PERMISSIONS = {
     "team:supervise",
     "campaign:read", "flow:results", "flow:steps",
     "user:read",
-    "number:read", "number:use_any",
+    "number:read", "number:use_any", "number:health",
   ],
 
   AGENT: [

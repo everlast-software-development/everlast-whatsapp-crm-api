@@ -24,7 +24,8 @@
     "check:supervision": "node tests/supervision.check.js",
     "check:ownership": "node tests/ownership.check.js",
     "check:saved-replies": "node tests/savedReplies.check.js",
-    "check:handoff-alerts": "node tests/handoffAlerts.check.js"
+    "check:handoff-alerts": "node tests/handoffAlerts.check.js",
+    "check:call-center": "node tests/callCenter.check.js"
   },
   "keywords": [],
   "author": "",

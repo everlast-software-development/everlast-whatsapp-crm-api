@@ -14,6 +14,6 @@ router.use(protect, resolveNumber());
 router.get("/my-numbers", requirePermission("number:read"), getConfiguredNumbers);
 
 router.get("/status", requirePermission("number:read"), getPhoneNumberStatus);
-router.get("/numbers", requirePermission("stats:read"), getAllPhoneNumbers);
+router.get("/numbers", requirePermission("number:health"), getAllPhoneNumbers);
 
 module.exports = router;

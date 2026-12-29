@@ -4,11 +4,12 @@ const logAudit = require("../../utils/audit");
 const { sendWhatsAppMessage } = require("../../utils/whatsappClient");
 const { fetchAndStoreMedia } = require("../../utils/whatsappMedia");
 const { emitToNumber } = require("../../utils/socket");
-const { claimBeforeSend, releaseClaim } = require("../../utils/conversationAssignment");
+const { saveOutgoing, undoTake } = require("../../utils/sendGate");
+const { staffReplyData } = require("../../utils/followUp");
 const { windowState, windowClosedError } = require("../../utils/messagingWindow");
 const numbers = require("../../utils/whatsappNumbers");
 const { handOffOnAgentReply } = require("../../utils/flowEngine");
-const { readClientMessageId, findDuplicateSend, isClientIdRace, assertMayReply } = require("../../utils/replyGuards");
+const { readClientMessageId, findDuplicateSend, isClientIdRace } = require("../../utils/replyGuards");
 const { logError } = require("../../utils/errorLog");
 
 const sendMessage = async (req, res, next) => {
@@ -25,7 +26,6 @@ const sendMessage = async (req, res, next) => {
       where: { id: parseInt(conversationId) },
       include: {
         customer: { select: { phone: true } },
-        assignedAgent: { select: { id: true, name: true, username: true } },
       },
     });
     if (!conversation) return next(new AppError("Conversation not found", 404));
@@ -59,12 +59,6 @@ const sendMessage = async (req, res, next) => {
     const duplicate = await findDuplicateSend(clientMessageId, conversation.id, quotedSelect);
     if (duplicate) return res.status(200).json({ success: true, data: duplicate, duplicate: true });
 
-    // Someone else owns this chat: only with an explicit "reply anyway".
-    assertMayReply(conversation, req.user, req.body.confirmOtherOwner === true);
-    // Nobody owns it: take it before sending, so a colleague pressing Send at
-    // the same moment can't reach the patient too (utils/conversationAssignment.js).
-    const claimed = await claimBeforeSend(conversation, req.user, req.body.confirmOtherOwner === true);
-
     const messageContent = content || mediaUrl;
 
     let quotedWhatsappMessageId = null;
@@ -76,7 +70,13 @@ const sendMessage = async (req, res, next) => {
       quotedWhatsappMessageId = quoted?.whatsappMessageId ?? null;
     }
 
-    let message = await prisma.message.create({
+    // Nobody else may have written meanwhile, and a chat nobody owns becomes the
+    // sender's — decided and saved in one step, before anything goes to WhatsApp.
+    const gate = await saveOutgoing({
+      conversation,
+      user: req.user,
+      lastSeenMessageId: req.body.lastSeenMessageId,
+      confirmed: req.body.confirmOtherOwner === true,
       data: {
         conversationId: parseInt(conversationId),
         senderType: "AGENT",
@@ -96,6 +96,7 @@ const sendMessage = async (req, res, next) => {
         },
       },
     });
+    let message = gate.message;
 
     try {
       const { whatsappMessageId } = await sendWhatsAppMessage({
@@ -147,12 +148,12 @@ const sendMessage = async (req, res, next) => {
         // An agent writing shows a campaign-only chat in the inbox.
         hiddenUntilReply: false,
         // A person answered: the patient is no longer waiting.
-        ...(message.status !== "FAILED" ? { awaitingReplySince: null, handedOffAt: null, lastAgentReplyAt: new Date() } : {}),
+        ...(message.status !== "FAILED" ? staffReplyData() : {}),
       },
     });
 
     // The chat was taken for this message (above); a send that failed gives it back.
-    if (message.status === "FAILED" && claimed) await releaseClaim(conversation, req.user);
+    if (message.status === "FAILED") await undoTake(conversation, req.user, gate);
     if (message.status === "SENT") {
       // A person is talking now: the store's AI stops too.
       require("../../utils/aiAssistant").stop(parseInt(conversationId), "a staff member replied");

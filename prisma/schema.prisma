@@ -412,11 +412,11 @@ model Conversation {
   whatsappNumber        WhatsAppNumber     @relation(fields: [whatsappNumberId], references: [id])
   assignedAgentId       Int?
   assignedAgent         User?              @relation("AssignedConversations", fields: [assignedAgentId], references: [id])
-  // When the current owner got the chat, and whether automatic assignment gave
-  // it (utils/autoAssign.js). An automatic assignment is a reservation: if the
-  // patient is still waiting after the set minutes, the chat goes back to
-  // Unassigned. A chat given by hand (or taken by replying) is never taken back.
+  // When the current owner got the chat.
   assignedAt            DateTime?
+  // Not used any more: automatic assignment was removed on 2026-12-29 (an agent
+  // owns a chat by sending the first message in it). Kept so the server version
+  // still running during that deploy could read the table.
   assignedAuto          Boolean            @default(false)
   // The store's AI (utils/aiAssistant.js): answering this chat since — set
   // while it handles a chat nobody owns (automatic assignment waits), cleared
@@ -446,6 +446,20 @@ model Conversation {
   awaitingReplySince    DateTime?
   // The last time a staff member (not a campaign, not the bot) replied.
   lastAgentReplyAt      DateTime?
+  // When the flow bot last answered this patient. With no owner and nobody
+  // waited for, the chat is "Browsing" (utils/chatPlaces.js): they are only
+  // looking around. Cleared when a staff member replies or it is resolved.
+  browsingAt            DateTime?
+  // The last flow button they tapped, and what they were looking at (the
+  // flow's saved offer or category).
+  lastTap               String?
+  lastTapAt             DateTime?
+  interest              String?
+  // The last campaign they answered: the inbox's campaign filter.
+  lastCampaignId        Int?
+  lastCampaign          Campaign?          @relation("LastAnsweredCampaign", fields: [lastCampaignId], references: [id], onDelete: SetNull)
+  // When they wrote again after the chat was resolved, until someone answers.
+  reopenedAt            DateTime?
   // Set by the agent; see ConversationOutcome.
   outcome               ConversationOutcome?
   outcomeAt             DateTime?
@@ -475,6 +489,8 @@ model Conversation {
   @@index([whatsappNumberId, assignedAgentId, status])
   @@index([whatsappNumberId, status])
   @@index([awaitingReplySince])
+  @@index([whatsappNumberId, browsingAt])
+  @@index([lastCampaignId])
   @@index([outcome, followUpAt])
 }
 
@@ -665,6 +681,8 @@ model Campaign {
   @@index([status, pauseReason])
   bookingRequests  BookingRequest[] @relation("CreditedBookingRequests")
   suggestedBookingRequests BookingRequest[] @relation("SuggestedBookingRequests")
+  // Chats whose patient answered this campaign last (Conversation.lastCampaignId).
+  lastAnsweredIn   Conversation[]       @relation("LastAnsweredCampaign")
 }
 
 model CampaignRecipient {

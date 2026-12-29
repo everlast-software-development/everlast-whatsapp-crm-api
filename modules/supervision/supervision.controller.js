@@ -3,7 +3,10 @@ const prisma = require("../../config/prisma");
 const AppError = require("../../utils/AppError");
 const { workingMinutesBetween } = require("../../utils/workingTime");
 const { getQuietHoursConfig, localMinuteOfDay } = require("../../utils/quietHours");
-const { CLICK_FILTERS, clickGroupIds } = require("./clickGroups");
+const { isAdminRole } = require("../../config/permissions");
+const numbers = require("../../utils/whatsappNumbers");
+const places = require("../../utils/chatPlaces");
+const { patientJourney } = require("../../utils/patientJourney");
 
 // The Supervision page: how every agent and every chat is doing, across all
 // WhatsApp numbers (a supervisor manages the whole team, whichever line a
@@ -11,9 +14,9 @@ const { CLICK_FILTERS, clickGroupIds } = require("./clickGroups");
 
 // A patient waiting this long (working time) for a reply is "no follow-up".
 const SLA_MINUTES = 30;
-// A wait older than this has "gone cold": the patient wrote long ago and
-// nobody answered. Shown on its own tab so it doesn't bury today's chats.
-const RECENT_MS = 24 * 60 * 60 * 1000;
+// A wait older than this has "gone cold": the patient wrote long ago and nobody
+// answered. Still in Waiting, with its own filter there.
+const COLD_MS = 24 * 60 * 60 * 1000;
 // Messages per page in a chat's timeline ("Load older messages" fetches more).
 const MESSAGE_PAGE = 100;
 // Flow runs idle this long without finishing count as dropped halfway.
@@ -22,6 +25,8 @@ const STALLED_FLOW_MS = 60 * 60 * 1000;
 const answersOf = (data) => (data && typeof data === "object" && data.answers && typeof data.answers === "object" ? data.answers : {});
 
 const PERSON = { select: { id: true, name: true, username: true } };
+// A chat's owner: the page says when they are offline.
+const OWNER = { select: { id: true, name: true, username: true, status: true } };
 // What a chat's timeline shows of each message (the failure reason included).
 const MESSAGE_SELECT = { id: true, senderType: true, content: true, messageType: true, mediaUrl: true, status: true, errorCode: true, errorTitle: true, createdAt: true, sender: PERSON };
 
@@ -106,10 +111,19 @@ const getOverview = async (req, res, next) => {
     // Waits from the last week, so a patient who wrote last night (quiet
     // hours) and was answered this morning counts as answered today.
     const weekAgo = new Date(today.getTime() - 7 * 24 * 60 * 60 * 1000);
-    const [waitingChats, followUpsDue, flowRunsToday, agents, assignedOpen, repliesToday, recentResponses, unreadChats] = await Promise.all([
+    const answeredNotResolved = {
+      AND: [places.withAgents(), { awaitingReplySince: null, lastAgentReplyAt: { not: null } }, { OR: [{ outcome: null }, { NOT: { outcome: "FOLLOW_UP" } }] }],
+    };
+    const [waitingChats, ownedWaiting, followUpsDue, flowRunsToday, people, assignedOpen, quietOpen, repliesToday, recentResponses, unreadChats, browsingChats] = await Promise.all([
+      // Nobody is there for them: no owner, or their agent is offline. The
+      // inbox's Waiting tab, on every line.
       prisma.conversation.findMany({
-        // A chat the store's AI is answering isn't waiting for a person.
-        where: { ...where, awaitingReplySince: { not: null }, status: { not: "RESOLVED" }, aiActiveAt: null },
+        where: { ...where, AND: [places.waiting()] },
+        select: { id: true, customerId: true, awaitingReplySince: true, assignedAgentId: true },
+      }),
+      // Patients waiting in a chat an agent owns, whether they are here or not.
+      prisma.conversation.findMany({
+        where: { ...where, AND: [places.withAgents(), { awaitingReplySince: { not: null } }] },
         select: { id: true, customerId: true, awaitingReplySince: true, assignedAgentId: true },
       }),
       prisma.conversation.count({
@@ -119,18 +133,21 @@ const getOverview = async (req, res, next) => {
         where: { updatedAt: { gte: today }, ...(where.whatsappNumberId ? { conversation: { whatsappNumberId: where.whatsappNumberId } } : {}) },
         select: { id: true, status: true, data: true, updatedAt: true, conversation: { select: { outcome: true } } },
       }),
-      // The team being supervised: agents and supervisors — not admins, and
-      // not the person looking (nobody supervises themselves).
+      // The team: agents and supervisors. Only an admin sees the admins (their
+      // own card included); a supervisor doesn't supervise them.
       prisma.user.findMany({
-        where: { isActive: true, role: { in: ["AGENT", "SUPERVISOR"] }, id: { not: req.user.id } },
+        where: { isActive: true, role: { in: isAdminRole(req.user.role) ? ["ADMIN", "AGENT", "SUPERVISOR"] : ["AGENT", "SUPERVISOR"] } },
         select: { id: true, name: true, username: true, role: true, status: true, lastActiveAt: true },
         orderBy: [{ role: "asc" }, { name: "asc" }],
       }),
       prisma.conversation.groupBy({
         by: ["assignedAgentId"],
-        where: { ...where, assignedAgentId: { not: null }, status: { not: "RESOLVED" } },
+        where: { ...where, AND: [places.withAgents()] },
         _count: { _all: true },
       }),
+      // Answered, the patient is quiet, and the chat is still open: to resolve
+      // (or give a follow-up date). What each agent's card counts.
+      prisma.conversation.groupBy({ by: ["assignedAgentId"], where: { ...where, ...answeredNotResolved }, _count: { _all: true } }),
       prisma.message.groupBy({
         by: ["senderId"],
         where: { senderType: "AGENT", senderId: { not: null }, createdAt: { gte: today }, ...(where.whatsappNumberId ? { conversation: { whatsappNumberId: where.whatsappNumberId } } : {}) },
@@ -139,12 +156,16 @@ const getOverview = async (req, res, next) => {
       }),
       responseTimes(weekAgo, where),
       // Patient messages nobody on the team has opened yet (opening the chat
-      // clears its count), in chats that aren't closed — as the inbox counts them.
+      // clears its count), as the inbox counts them: not in closed chats, and
+      // not from people who are only browsing.
       prisma.conversation.findMany({
-        where: { ...where, unreadCount: { gt: 0 }, status: { not: "RESOLVED" } },
+        where: { ...where, ...places.UNREAD },
         select: { assignedAgentId: true, unreadCount: true },
       }),
+      prisma.conversation.findMany({ where: { ...where, AND: [await places.browsing(where.whatsappNumberId)] }, select: { customerId: true } }),
     ]);
+    // The demo accounts of the documentation screenshots never mix with the team.
+    const agents = people.filter((u) => numbers.isDemoUser(u) === numbers.isDemoUser(req.user));
     // Today's waits (patients who wrote today), for the response-time numbers.
     const responses = recentResponses.filter((r) => r.askedAt >= today);
     // Patients answered today, whenever they wrote: one per wait a person on
@@ -152,17 +173,19 @@ const getOverview = async (req, res, next) => {
     const answeredToday = recentResponses.filter((r) => r.repliedAt && r.repliedAt >= today && r.agentId);
     const unreadOf = (list) => ({ chats: list.length, messages: list.reduce((n, c) => n + c.unreadCount, 0) });
 
-    // Today's waits only; a patient on two lines counts once.
-    const recentSince = now.getTime() - RECENT_MS;
-    const goneCold = new Set(waitingChats.filter((c) => c.awaitingReplySince.getTime() < recentSince).map((c) => c.customerId));
-    const waiting = waitingChats
-      .filter((c) => c.awaitingReplySince.getTime() >= recentSince)
-      .map((c) => ({ ...c, minutes: workingMinutesBetween(c.awaitingReplySince, now) }));
+    const withMinutes = (list) => list.map((c) => ({ ...c, minutes: workingMinutesBetween(c.awaitingReplySince, now) }));
+    const waiting = withMinutes(waitingChats);
+    const owned = withMinutes(ownedWaiting);
+    const inWaiting = new Set(waiting.map((c) => c.id));
+    const ownerHere = owned.filter((c) => !inWaiting.has(c.id));
+    // A patient on two lines counts once.
     const patients = (list) => new Set(list.map((c) => c.customerId)).size;
-    const overSla = waiting.filter((c) => c.minutes >= SLA_MINUTES);
+    const isOver = (c) => c.minutes >= SLA_MINUTES;
+    const coldBefore = now.getTime() - COLD_MS;
     const runs = flowRunsToday.map((r) => ({ ...r, state: flowState({ ...r, flow: null }, now.getTime()) }));
 
     const assignedMap = new Map(assignedOpen.map((g) => [g.assignedAgentId, g._count._all]));
+    const quietMap = new Map(quietOpen.map((g) => [g.assignedAgentId, g._count._all]));
     const repliesMap = new Map(repliesToday.map((g) => [g.senderId, g._count._all]));
     const lastReplyMap = new Map(repliesToday.map((g) => [g.senderId, g._max.createdAt]));
     const answered = responses.filter((r) => r.minutes !== null);
@@ -172,12 +195,15 @@ const getOverview = async (req, res, next) => {
       const unread = unreadOf(unreadChats.filter((c) => c.assignedAgentId === a.id));
       return {
         ...a,
+        // Admins answer patients but chats are never theirs.
+        isAdmin: isAdminRole(a.role),
         openChats: assignedMap.get(a.id) || 0,
+        answeredNotResolved: quietMap.get(a.id) || 0,
         answeredToday: answeredToday.filter((r) => r.agentId === a.id).length,
         unreadChats: unread.chats,
         unreadMessages: unread.messages,
-        waiting: waiting.filter((c) => c.assignedAgentId === a.id).length,
-        waitingOverSla: overSla.filter((c) => c.assignedAgentId === a.id).length,
+        waiting: owned.filter((c) => c.assignedAgentId === a.id).length,
+        waitingOverSla: owned.filter((c) => c.assignedAgentId === a.id && isOver(c)).length,
         repliesToday: repliesMap.get(a.id) || 0,
         lastReplyAt: lastReplyMap.get(a.id) || null,
         avgResponseMinutes: avg(mine),
@@ -191,10 +217,18 @@ const getOverview = async (req, res, next) => {
         generatedAt: now,
         kpis: {
           waiting: patients(waiting),
-          waitingOverSla: patients(overSla),
+          waitingOverSla: patients(waiting.filter(isOver)),
           unassignedWaiting: patients(waiting.filter((c) => !c.assignedAgentId)),
-          // Waiting over a day: on the "Gone cold" tab, not in the counts above.
-          goneCold: goneCold.size,
+          // Their agent is offline: in Waiting too, so anyone can answer.
+          agentOfflineWaiting: patients(waiting.filter((c) => c.assignedAgentId)),
+          // Waiting over a day: counted in Waiting, with its own filter there.
+          goneCold: patients(waiting.filter((c) => c.awaitingReplySince.getTime() < coldBefore)),
+          // Waiting in a chat whose agent is here: that agent's to answer. An
+          // offline agent's are in Waiting, above.
+          waitingWithAgents: patients(ownerHere),
+          waitingWithAgentsOverSla: patients(ownerHere.filter(isOver)),
+          answeredNotResolved: quietOpen.reduce((n, g) => n + g._count._all, 0),
+          browsing: patients(browsingChats),
           longestWaitMinutes: waiting.reduce((m, c) => Math.max(m, c.minutes), 0),
           droppedHalfwayToday: runs.filter((r) => r.state.droppedHalfway).length,
           flowsStartedToday: runs.length,
@@ -215,20 +249,45 @@ const getOverview = async (req, res, next) => {
 };
 
 // ─── GET /api/supervision/conversations ─────────────────────────────────────
-// ?filter= waiting | unread | cold | halfway | browsed | asked_agent | follow_up | all
-// &agentId= <id> | unassigned   &numberId=   &search=   &page=
-// One row per PATIENT: if they match on two lines, the newest chat is the row
-// and the others ride along in `otherChats`. Pages count patients.
-const FILTERS = ["waiting", "unread", "cold", "halfway", ...CLICK_FILTERS, "follow_up", "all"];
+// ?filter= waiting | with_agents | browsing | follow_up | resolved | all
+//   waiting:  &reason= &wait= &closing= &campaignId=
+//   browsing: &interest= &campaignId= &active= &canWrite= &halfway=1
+// &agentId= <id> | unassigned   &numberId=   &search=   &days=   &page=
+// The places are the inbox's own (utils/chatPlaces.js). One row per PATIENT: if
+// they match on two lines, the first chat is the row and the others ride along
+// in `otherChats`. Pages count patients.
+const NEWEST = [{ lastMessageAt: { sort: "desc", nulls: "last" } }, { id: "desc" }];
+const LONGEST_WAIT = { awaitingReplySince: { sort: "asc", nulls: "last" } };
+const PLACES = {
+  waiting: { where: places.waiting, orderBy: [LONGEST_WAIT, { id: "asc" }], filters: true },
+  // Patients still waiting for their agent first.
+  with_agents: { where: places.withAgents, orderBy: [LONGEST_WAIT, ...NEWEST] },
+  browsing: { where: places.browsing, orderBy: [{ browsingAt: { sort: "desc", nulls: "last" } }, { id: "desc" }], filters: true },
+  follow_up: { where: places.followUps, orderBy: [{ followUpAt: "asc" }, { id: "asc" }] },
+  resolved: { where: places.resolved, orderBy: NEWEST },
+  all: { where: () => ({}), orderBy: NEWEST },
+};
+
+// Chats whose latest flow run was left before the end.
+async function droppedHalfwayIds(now) {
+  const runs = await prisma.$queryRaw`
+    SELECT DISTINCT ON (fr."conversationId") fr."conversationId", fr.status, fr.data, fr."updatedAt"
+    FROM "FlowRun" fr
+    ORDER BY fr."conversationId", fr."startedAt" DESC`;
+  return runs.filter((r) => flowState(r, now.getTime()).droppedHalfway).map((r) => r.conversationId);
+}
 
 const getConversations = async (req, res, next) => {
   try {
-    const filter = FILTERS.includes(req.query.filter) ? req.query.filter : "waiting";
+    const place = PLACES[req.query.filter] || PLACES.waiting;
     const page = Math.max(1, parseInt(req.query.page) || 1);
     const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 50));
     const now = new Date();
 
-    const where = { ...numberFilter(req) };
+    const line = numberFilter(req);
+    const where = { ...line, AND: [await place.where(line.whatsappNumberId)] };
+    if (place.filters) where.AND.push(...places.filterConditions(req.query));
+    if (place === PLACES.browsing && req.query.halfway === "1") where.id = { in: await droppedHalfwayIds(now) };
     if (req.query.agentId === "unassigned") where.assignedAgentId = null;
     else if (Number.isInteger(parseInt(req.query.agentId))) where.assignedAgentId = parseInt(req.query.agentId);
     // ?days= : only chats with a message in the last N days (any filter).
@@ -238,39 +297,7 @@ const getConversations = async (req, res, next) => {
     if (search) {
       where.customer = { OR: [{ name: { contains: search, mode: "insensitive" } }, { phone: { contains: search.replace(/^\+/, "") } }] };
     }
-
-    // Newest first, like WhatsApp — the waiting timer shows who is overdue.
-    let orderBy = [{ lastMessageAt: { sort: "desc", nulls: "last" } }, { id: "desc" }];
-    const recentSince = new Date(now.getTime() - RECENT_MS);
-    if (filter === "waiting") {
-      where.awaitingReplySince = { gte: recentSince };
-      where.status = { not: "RESOLVED" };
-      where.aiActiveAt = null;
-    } else if (filter === "unread") {
-      where.unreadCount = { gt: 0 };
-      where.status = { not: "RESOLVED" };
-    } else if (filter === "cold") {
-      where.awaitingReplySince = { lt: recentSince };
-      where.status = { not: "RESOLVED" };
-    } else if (filter === "follow_up") {
-      where.outcome = "FOLLOW_UP";
-      orderBy = { followUpAt: "asc" };
-    } else if (filter === "halfway") {
-      // Chats whose latest flow run stopped halfway and that no agent has
-      // closed out yet (no outcome, or only a pending follow-up; an older
-      // retired tag counts as closed out).
-      const runs = await prisma.$queryRaw`
-        SELECT DISTINCT ON (fr."conversationId") fr."conversationId", fr.status, fr.data, fr."updatedAt"
-        FROM "FlowRun" fr
-        ORDER BY fr."conversationId", fr."startedAt" DESC`;
-      const ids = runs
-        .filter((r) => flowState(r, now.getTime()).droppedHalfway)
-        .map((r) => r.conversationId);
-      where.id = { in: ids };
-      where.OR = [{ outcome: null }, { outcome: "FOLLOW_UP" }];
-    } else if (CLICK_FILTERS.includes(filter)) {
-      where.id = { in: await clickGroupIds(filter) };
-    }
+    const { orderBy } = place;
 
     const matching = await prisma.conversation.findMany({ where, orderBy, select: { id: true, customerId: true }, take: 5000 });
     const order = [];
@@ -292,8 +319,9 @@ const getConversations = async (req, res, next) => {
         include: {
           customer: { select: { id: true, name: true, phone: true } },
           whatsappNumber: { select: { id: true, label: true } },
-          assignedAgent: PERSON,
+          assignedAgent: OWNER,
           outcomeBy: PERSON,
+          lastCampaign: { select: { id: true, name: true } },
           flowRuns: { orderBy: { startedAt: "desc" }, take: 1, include: { flow: { select: { name: true } } } },
           _count: { select: { notes: true } },
         },
@@ -317,6 +345,16 @@ const getConversations = async (req, res, next) => {
         awaitingReplySince: c.awaitingReplySince,
         waitingMinutes,
         overSla: waitingMinutes !== null && waitingMinutes >= SLA_MINUTES,
+        lastCustomerMessageAt: c.lastCustomerMessageAt,
+        // Why they are here: asked for an agent, came back after resolved,
+        // what they tapped and were looking at.
+        handedOffAt: c.handedOffAt,
+        reopenedAt: c.reopenedAt,
+        browsingAt: c.browsingAt,
+        lastTap: c.lastTap,
+        lastTapAt: c.lastTapAt,
+        interest: c.interest,
+        lastCampaign: c.lastCampaign,
         outcome: c.outcome,
         outcomeAt: c.outcomeAt,
         outcomeBy: c.outcomeBy,
@@ -356,6 +394,19 @@ const getConversations = async (req, res, next) => {
   }
 };
 
+// ─── GET /api/supervision/filter-options?filter=waiting|browsing&numberId= ──
+// The campaigns and interests those chats have, for the page's filters.
+const getFilterOptions = async (req, res, next) => {
+  try {
+    const place = PLACES[req.query.filter];
+    if (!place?.filters) return next(new AppError("filter must be waiting or browsing", 400));
+    const line = numberFilter(req);
+    res.status(200).json({ success: true, data: await places.filterOptions({ ...line, AND: [await place.where(line.whatsappNumberId)] }) });
+  } catch (err) {
+    next(err);
+  }
+};
+
 // ─── GET /api/supervision/conversations/:id ─────────────────────────────────
 // Everything about one chat for the side panel: latest messages, when the
 // patient waited and how long each reply took, flow progress, outcome,
@@ -369,7 +420,7 @@ const getConversationTimeline = async (req, res, next) => {
       include: {
         customer: { select: { id: true, name: true, phone: true, tags: true, optedOut: true } },
         whatsappNumber: { select: { id: true, label: true } },
-        assignedAgent: PERSON,
+        assignedAgent: OWNER,
         outcomeBy: PERSON,
         notes: { orderBy: { createdAt: "desc" }, include: { author: PERSON } },
         flowRuns: { orderBy: { startedAt: "desc" }, take: 5, include: { flow: { select: { name: true } } } },
@@ -425,6 +476,8 @@ const getConversationTimeline = async (req, res, next) => {
       select: { action: true, actorUsername: true, details: true, createdAt: true },
     });
 
+    const journey = await patientJourney(conversation);
+
     const waitingMinutes =
       conversation.awaitingReplySince && conversation.status !== "RESOLVED" ? workingMinutesBetween(conversation.awaitingReplySince, now) : null;
 
@@ -439,6 +492,8 @@ const getConversationTimeline = async (req, res, next) => {
         hasOlder,
         otherChats,
         waits: waits.reverse(),
+        // The campaign, taps and answers that led here, and when they asked for an agent.
+        journey,
         history,
         slaMinutes: SLA_MINUTES,
       },
@@ -614,4 +669,4 @@ const getSeenBy = async (req, res, next) => {
   }
 };
 
-module.exports = { getOverview, getConversations, getConversationTimeline, getOlderMessages, getSeenBy, getActivity, SLA_MINUTES, startOfLocalDay, responseTimes, messageText, _flowState: flowState };
+module.exports = { getOverview, getConversations, getFilterOptions, getConversationTimeline, getOlderMessages, getSeenBy, getActivity, SLA_MINUTES, startOfLocalDay, responseTimes, messageText, _flowState: flowState };

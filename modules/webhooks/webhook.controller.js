@@ -13,7 +13,6 @@ const { sendWhatsAppMessage } = require("../../utils/whatsappClient");
 const { applySuppressions, liftSuppression } = require("../../utils/optOutSuppression");
 const { attributeReply } = require("../../utils/campaignAttribution");
 const flowEngine = require("../../utils/flowEngine");
-const { autoAssign } = require("../../utils/autoAssign");
 const storeEvents = require("../../utils/storeEvents");
 const aiAssistant = require("../../utils/aiAssistant");
 const { patientWroteData } = require("../../utils/followUp");
@@ -813,55 +812,51 @@ const processChangePayload = async (body) => {
     }
 
     // A patient writing to a chat marked Resolved reopens it, so a new question
-    // can never sit unseen in the resolved pile.
-    const reopening = conversation.status === "RESOLVED";
+    // can never sit unseen in the resolved pile. A STOP isn't a question: it
+    // is recorded above, nobody has to answer it, so it neither reopens the
+    // chat nor makes the patient "waiting".
+    const stopping = optIntent === "OUT" || optIntent === "OUT_ALL";
+    const reopening = conversation.status === "RESOLVED" && !stopping;
     // A patient writing again also clears the chat's outcome: a pending
     // follow-up is moot (they came back on their own), and an old retired tag
     // (Not interested / No answer / Booked) would only be stale. Any message
     // counts, a STOP keyword included: opt-out is recorded above, separately.
     const clearingOutcome = Boolean(conversation.outcome || conversation.followUpAt);
-    // Resolving a chat unassigns it, so a reopened one is normally given out
-    // like a new chat. If it still has an owner (someone wrote in it after it
-    // was resolved) it goes back to them when they're online; when they aren't,
-    // it returns to Unassigned so an online agent gets it (below).
-    let ownerAway = false;
-    const previousOwnerId = conversation.assignedAgentId;
-    if (reopening && previousOwnerId) {
-      const owner = await prisma.user.findUnique({ where: { id: previousOwnerId }, select: { status: true, isActive: true } });
-      ownerAway = !owner || !owner.isActive || owner.status !== "ONLINE";
-    }
+    const now = new Date();
 
     await prisma.conversation.update({
       where: { id: conversation.id },
       data: {
         unreadCount: { increment: 1 },
         lastMessage: content.startsWith(UNSUPPORTED_PREFIX) ? UNSUPPORTED_PREVIEW : content,
-        lastMessageAt: new Date(),
+        lastMessageAt: now,
         lastSenderType: "CUSTOMER",
-        lastCustomerMessageAt: new Date(),
+        lastCustomerMessageAt: now,
         // A campaign-only chat becomes inbox work now that the patient wrote.
         hiddenUntilReply: false,
         // Starts the "waiting for a reply" clock if it isn't running already.
-        ...patientWroteData(conversation),
+        ...(stopping ? {} : patientWroteData(conversation, now)),
+        ...(campaignReply ? { lastCampaignId: campaignReply.campaign.id } : {}),
         // The previous outcome (kept in the history) no longer shows as current.
         ...(reopening || clearingOutcome
           ? { outcome: null, outcomeAt: null, outcomeById: null, followUpAt: null, followUpNotifiedAt: null }
           : {}),
-        // Reopening a resolved chat starts fresh: the wait from now.
-        ...(reopening ? { status: "OPEN", awaitingReplySince: new Date() } : {}),
-        ...(ownerAway ? { assignedAgentId: null, assignedAt: null, assignedAuto: false } : {}),
+        // Reopening a resolved chat starts fresh: the wait from now, and no
+        // owner (resolving clears it; chats resolved before that rule may still
+        // have one). "Came back" only when they had written before — a chat a
+        // campaign made for someone new is stored as resolved too.
+        ...(reopening
+          ? {
+              status: "OPEN", awaitingReplySince: now, handedOffAt: null, browsingAt: null,
+              assignedAgentId: null, assignedAt: null,
+              reopenedAt: conversation.lastCustomerMessageAt ? now : null,
+            }
+          : {}),
       },
     });
-    if (ownerAway) {
-      conversation.assignedAgentId = null; // so automatic assignment below picks an online agent
+    if (reopening && conversation.assignedAgentId) {
+      conversation.assignedAgentId = null;
       emitToNumber(number.id, "conversation.assigned", { conversationId: conversation.id, agentId: null, agentUsername: null });
-      logAudit({
-        action: "conversation.unassigned",
-        actor: null,
-        targetType: "conversation",
-        targetId: conversation.id,
-        details: { previousAgentId: previousOwnerId, reason: "the patient wrote again while the owner was offline" },
-      });
     }
 
     if (clearingOutcome) {
@@ -925,19 +920,15 @@ const processChangePayload = async (body) => {
     });
     // Nobody owns the chat: once the flow has had its say (it may be talking
     // to the patient, or hand them over itself), the store's AI answers it
-    // when it's switched on (utils/aiAssistant.js); otherwise the next online
-    // agent gets it, so the team doesn't race for it. A STOP needs no one.
-    const stopping = optIntent === "OUT" || optIntent === "OUT_ALL";
+    // when it's switched on (utils/aiAssistant.js). Otherwise it is in Waiting,
+    // and the first agent to write in it has it. A STOP needs no one.
     if (!conversation.assignedAgentId && !stopping) {
       flowDone.then(async ({ consumed } = {}) => {
         // A message the flow took (a tap on its button, an answer to its
         // question) is the flow's — even when that tap ended the flow, so the
         // AI never answers it a second time.
-        // Nor is it given to an agent: the flow answered it (or hands over
-        // itself, with its own assignment).
         if (consumed) return;
-        const aiTook = await aiAssistant.handleInbound({ numberId: number.id, conversation, customer, message, rawType, content, name, optIntent });
-        if (!aiTook) await autoAssign(conversation.id, { reason: "new message" });
+        await aiAssistant.handleInbound({ numberId: number.id, conversation, customer, message, rawType, content, name, optIntent });
       });
     }
     // STOP: the AI stops in this chat, and the store's own WhatsApp switch goes off too.

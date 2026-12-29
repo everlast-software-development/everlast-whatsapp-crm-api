@@ -305,18 +305,18 @@ async function handleTap({ number, conversation, customer, buttonPayload }) {
       .update({ where: { id: reminder.id }, data: { details: { ...(reminder.details || {}), dok32: { ...dok32Result, at: new Date().toISOString() } } } })
       .catch(() => {});
   } else {
-    // A person must find a new time: waiting, a note, and an agent.
+    // A person must find a new time: waiting, a note, and an alert to the team
+    // (the chat's owner, when it has one).
     await handedToTeam(conversation.id);
     const note = `Asked to reschedule ${what || "their appointment"} (appointment reminder).`;
     const at = await saveHandoffAlert(conversation.id, { flowName: "Appointment reminder", interest: note });
     await prisma.conversationNote.create({ data: { conversationId: conversation.id, authorId: null, body: note } }).catch(() => {});
-    const agent = await require("./autoAssign").autoAssign(conversation.id, { reason: "Reschedule request", note });
-    if (!agent) {
-      emitToNumberStaff(number.id, "flow.handoff", {
-        conversationId: conversation.id, customerName: customer.name || null, customerPhone: customer.phone,
-        agentId: null, agentUsername: null, flowName: "Appointment reminder", interest: note, at,
-      });
-    }
+    const owned = await prisma.conversation.findUnique({ where: { id: conversation.id }, select: { assignedAgent: { select: { id: true, username: true } } } });
+    emitToNumberStaff(number.id, "flow.handoff", {
+      conversationId: conversation.id, customerName: customer.name || null, customerPhone: customer.phone,
+      agentId: owned?.assignedAgent?.id ?? null, agentUsername: owned?.assignedAgent?.username ?? null,
+      flowName: "Appointment reminder", interest: note, at,
+    });
   }
   emitToNumber(number.id, "conversation.updated", { conversationId: conversation.id });
   logAudit({ action: "appointment_reminder.answered", actor: null, targetType: "conversation", targetId: conversation.id, details: { reminderId: reminder.id, appointmentId: reminder.appointmentId, kind: reminder.kind, response: action } });

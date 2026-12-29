@@ -1,7 +1,7 @@
 const express = require("express");
 const protect = require("../../middleware/auth");
 const requirePermission = require("../../middleware/permissions");
-const { getOverview, getConversations, getConversationTimeline, getOlderMessages, getSeenBy, getActivity } = require("./supervision.controller");
+const { getOverview, getConversations, getFilterOptions, getConversationTimeline, getOlderMessages, getSeenBy, getActivity } = require("./supervision.controller");
 
 const router = express.Router();
 
@@ -11,6 +11,7 @@ router.use(protect, requirePermission("team:supervise"));
 
 router.get("/overview", getOverview);
 router.get("/conversations", getConversations);
+router.get("/filter-options", getFilterOptions);
 router.get("/conversations/:id", getConversationTimeline);
 router.get("/conversations/:id/messages", getOlderMessages);
 // Who opened a colleague's chat (supervisors and admins only).
@@ -47,7 +48,8 @@ router.get("/report/transcripts", getTranscripts);
 // The separate, detailed reports.
 const { getTeamReport, getCampaignsReport, getChatsReport } = require("./reports.controller");
 router.get("/reports/team", getTeamReport);
-router.get("/reports/campaigns", getCampaignsReport);
+// Campaign results belong to marketing: directors and admins, not supervisors.
+router.get("/reports/campaigns", requirePermission("campaign:read"), getCampaignsReport);
 router.get("/reports/chats", getChatsReport);
 
 module.exports = router;

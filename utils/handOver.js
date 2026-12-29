@@ -1,5 +1,5 @@
-// Handing someone's work to a colleague (or back to the shared queue): their
-// open chats. Used at the end of a shift, by a supervisor covering an absence,
+// Handing someone's work to a colleague (or back to everyone, where patients who
+// still need an answer show in Waiting): their open chats. Used at the end of a shift, by a supervisor covering an absence,
 // and when an account is deactivated or loses inbox access — so no patient is
 // left with an owner who isn't there.
 
@@ -24,15 +24,8 @@ async function handOver(fromUserId, toUserId, actor, { reason = "hand over" } = 
 
   await prisma.conversation.updateMany({
     where: { id: { in: chats.map((c) => c.id) }, assignedAgentId: fromUserId },
-    data: { assignedAgentId: to ? to.id : null, assignedAt: to ? new Date() : null, assignedAuto: false },
+    data: { assignedAgentId: to ? to.id : null, assignedAt: to ? new Date() : null },
   });
-  // Back to the queue: shared out to the agents who are online (never straight
-  // back to the person handing them over).
-  if (!to && chats.length) {
-    const auto = require("./autoAssign");
-    auto.rememberReleased(chats.map((c) => c.id), fromUserId);
-    auto.shareBacklog();
-  }
 
   if (to) for (const c of chats) require("./aiAssistant").stop(c.id, "handed to a person");
   for (const c of chats) {

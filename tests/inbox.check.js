@@ -17,7 +17,8 @@ require("dotenv").config({ path: __dirname + "/../config.env", quiet: true });
 const prisma = require("../config/prisma");
 const numbers = require("../utils/whatsappNumbers");
 const { receiveWhatsAppMessage } = require("../modules/webhooks/webhook.controller");
-const { claimIfUnassigned, isAssignable } = require("../utils/conversationAssignment");
+const { isAssignable } = require("../utils/conversationAssignment");
+const { saveOutgoing } = require("../utils/sendGate");
 const { windowState } = require("../utils/messagingWindow");
 
 const RESET = "\x1b[0m", G = "\x1b[32m", R = "\x1b[31m", D = "\x1b[90m";
@@ -186,18 +187,16 @@ async function main() {
 
     // ── replying claims: two agents at the same moment ──────────────────────
     const convId = recipients.window.conv.id;
-    await prisma.conversation.update({ where: { id: convId }, data: { assignedAgentId: null } });
-    const [claimA, claimB] = await Promise.all([
-      claimIfUnassigned({ conversationId: convId, numberId: numA.id, user: agentA }),
-      claimIfUnassigned({ conversationId: convId, numberId: numA.id, user: agentB }),
-    ]);
+    const chat = await prisma.conversation.update({ where: { id: convId }, data: { assignedAgentId: null } });
+    const lastSeen = (await prisma.message.findFirst({ where: { conversationId: convId }, orderBy: { id: "desc" } })).id;
+    const reply = (user) =>
+      saveOutgoing({ conversation: chat, user, lastSeenMessageId: lastSeen, data: { conversationId: convId, senderType: "AGENT", senderId: user.id, content: "hi", status: "PENDING" } })
+        .then(() => "sent", (err) => err.errorCode);
+    const both = await Promise.all([reply(agentA), reply(agentB)]);
     const owner = (await prisma.conversation.findUnique({ where: { id: convId } })).assignedAgentId;
-    const winner = claimA ? agentA.id : claimB ? agentB.id : null;
-    check("two simultaneous replies: exactly one claims, and it keeps it",
-      (claimA !== claimB) && owner === winner, `→ A:${claimA} B:${claimB} owner:${owner}`);
-
-    const again = await claimIfUnassigned({ conversationId: convId, numberId: numA.id, user: claimA ? agentB : agentA });
-    check("replying to an already-owned chat does not take it", !again);
+    const winner = both[0] === "sent" ? agentA.id : agentB.id;
+    check("two simultaneous replies: exactly one is saved, and its sender has the chat",
+      both.filter((r) => r === "sent").length === 1 && both.includes("COLLEAGUE_REPLIED") && owner === winner, `→ ${both.join(" / ")} owner:${owner}`);
 
     // ── the 24-hour window ──────────────────────────────────────────────────
     const now = Date.now();

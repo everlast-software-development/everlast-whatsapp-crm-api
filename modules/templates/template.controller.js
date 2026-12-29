@@ -6,10 +6,11 @@ const { sendWhatsAppMessage } = require("../../utils/whatsappClient");
 const numbers = require("../../utils/whatsappNumbers");
 const { emitToNumber } = require("../../utils/socket");
 const logAudit = require("../../utils/audit");
-const { claimBeforeSend, releaseClaim } = require("../../utils/conversationAssignment");
+const { saveOutgoing, undoTake } = require("../../utils/sendGate");
+const { staffReplyData } = require("../../utils/followUp");
 const { roleHasPermission } = require("../../config/permissions");
 const { handOffOnAgentReply } = require("../../utils/flowEngine");
-const { readClientMessageId, findDuplicateSend, isClientIdRace, assertMayReply } = require("../../utils/replyGuards");
+const { readClientMessageId, findDuplicateSend, isClientIdRace } = require("../../utils/replyGuards");
 const { buildTemplateSend, fillInFields } = require("../../utils/templateSend");
 const { windowState, windowClosedError } = require("../../utils/messagingWindow");
 const { describeMetaTemplateError } = require("../../utils/metaErrors");
@@ -819,7 +820,6 @@ const sendTemplate = async (req, res, next) => {
       where: { id: conversationId },
       include: {
         customer: true,
-        assignedAgent: { select: { id: true, name: true, username: true } },
       },
     });
     if (!conversation || conversation.whatsappNumberId !== req.numberId) {
@@ -883,9 +883,6 @@ const sendTemplate = async (req, res, next) => {
 
     const duplicate = await findDuplicateSend(clientMessageId, conversation.id);
     if (duplicate) return res.status(200).json({ success: true, data: duplicate, duplicate: true });
-    assertMayReply(conversation, req.user, req.body.confirmOtherOwner === true);
-    // Nobody owns it: take it before sending (see message.controller.js).
-    const claimed = await claimBeforeSend(conversation, req.user, req.body.confirmOtherOwner === true);
 
     // This block used to duplicate utils/templateSend.js inline. Two copies meant
     // every number-aware fix had to be made twice, and a test send would stop
@@ -897,7 +894,12 @@ const sendTemplate = async (req, res, next) => {
       { fields },
     );
 
-    let message = await prisma.message.create({
+    // Same gate as a typed message (utils/sendGate.js).
+    const gate = await saveOutgoing({
+      conversation,
+      user: req.user,
+      lastSeenMessageId: req.body.lastSeenMessageId,
+      confirmed: req.body.confirmOtherOwner === true,
       data: {
         conversationId,
         senderType: "AGENT",
@@ -909,6 +911,7 @@ const sendTemplate = async (req, res, next) => {
         status: "PENDING",
       },
     });
+    let message = gate.message;
 
     try {
       const { whatsappMessageId } = await sendWhatsAppMessage({
@@ -934,12 +937,12 @@ const sendTemplate = async (req, res, next) => {
         // An agent writing shows a campaign-only chat in the inbox.
         hiddenUntilReply: false,
         // A person answered: the patient is no longer waiting.
-        ...(message.status !== "FAILED" ? { awaitingReplySince: null, handedOffAt: null, lastAgentReplyAt: new Date() } : {}),
+        ...(message.status !== "FAILED" ? staffReplyData() : {}),
       },
     });
 
     // The chat was taken for this message (above); a send that failed gives it back.
-    if (message.status === "FAILED" && claimed) await releaseClaim(conversation, req.user);
+    if (message.status === "FAILED") await undoTake(conversation, req.user, gate);
     if (message.status === "SENT") {
       require("../../utils/aiAssistant").stop(conversationId, "a staff member replied");
       await handOffOnAgentReply(conversationId);

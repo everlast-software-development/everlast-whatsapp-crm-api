@@ -71,7 +71,7 @@ async function roles() {
   const can = (p) => roleHasPermission("SUPERVISOR", p);
   check("works as an agent: reads, replies, assigns chats", ["conversation:read", "conversation:write", "conversation:assign", "message:send"].every(can));
   check("has the Supervision page", can("team:supervise"));
-  check("can read campaign results", can("campaign:read"));
+  check("no campaigns, flows or number health: those are marketing's", !can("campaign:read") && !can("flow:results") && !can("number:health"));
   check("can't create, send or control campaigns", !can("campaign:write") && !can("campaign:send") && !can("campaign:control"));
   check("can't open Settings or manage users", !can("settings:write") && !can("user:write") && !can("number:write"));
   check("agents don't get the Supervision page", !roleHasPermission("AGENT", "team:supervise"));
@@ -176,10 +176,10 @@ async function supervisionViews(convId) {
   check("overview counts who is waiting and who is over 30 min", k.waiting >= 2 && k.waitingOverSla >= 1 && k.longestWaitMinutes >= 45, JSON.stringify(k));
   check("…unassigned waiting is counted", k.unassignedWaiting >= 1);
   const boardIds = ov.body.data.agents.map((a) => a.id);
-  check("the board leaves out the supervisor looking at it", !boardIds.includes(supervisor.id));
+  check("the board shows the supervisor looking at it", boardIds.includes(supervisor.id));
   check("…and leaves out admins", ov.body.data.agents.every((a) => a.role !== "ADMIN"));
   const asAdmin = await call(sup.getOverview, req(ctx.admin, { query: { numberId: String(ctx.number.id) } }));
-  check("an admin's board shows the supervisor, but not the admin", asAdmin.body.data.agents.some((a) => a.id === supervisor.id) && !asAdmin.body.data.agents.some((a) => a.id === ctx.admin.id));
+  check("an admin's board shows the supervisor and the admin", asAdmin.body.data.agents.some((a) => a.id === supervisor.id) && asAdmin.body.data.agents.some((a) => a.id === ctx.admin.id && a.isAdmin));
   const me = ov.body.data.agents.find((a) => a.id === agent.id);
   check("agent board: their last reply time", me && Boolean(me.lastReplyAt));
 
@@ -203,26 +203,28 @@ async function supervisionViews(convId) {
   const rows = waiting.body?.data || [];
   const iLong = rows.findIndex((r) => r.id === long.id);
   const iShort = rows.findIndex((r) => r.id === short.id);
-  check("'waiting' lists the newest message first", iLong !== -1 && iShort !== -1 && iShort < iLong, `positions ${iShort}, ${iLong}`);
+  check("'waiting' lists the longest wait first", iLong !== -1 && iShort !== -1 && iLong < iShort, `positions ${iShort}, ${iLong}`);
   check("…flags the one over 30 minutes", rows[iLong]?.overSla === true && rows[iShort]?.overSla === false, `${rows[iLong]?.waitingMinutes}m / ${rows[iShort]?.waitingMinutes}m`);
   const mine = await call(sup.getConversations, q({ filter: "waiting", agentId: String(agent.id) }));
   check("filter by agent", mine.body.data.every((r) => r.assignedAgent?.id === agent.id) && mine.body.data.some((r) => r.id === long.id));
   const unassigned = await call(sup.getConversations, q({ filter: "waiting", agentId: "unassigned" }));
   check("filter unassigned", unassigned.body.data.every((r) => !r.assignedAgent) && unassigned.body.data.some((r) => r.id === short.id));
 
-  const halfway = await call(sup.getConversations, q({ filter: "halfway" }));
+  // Both are browsing (the flow answered them); one left before the end.
+  await prisma.conversation.updateMany({ where: { id: { in: [doneConv.id, dropConv.id] } }, data: { awaitingReplySince: null, browsingAt: new Date() } });
+  const halfway = await call(sup.getConversations, q({ filter: "browsing", halfway: "1" }));
   check("'dropped halfway' shows the expired flow", halfway.body.data.some((r) => r.id === dropConv.id && r.flow?.droppedHalfway));
   check("…but not the one that finished", !halfway.body.data.some((r) => r.id === doneConv.id));
   // A patient who wrote two days ago and was never answered has "gone cold".
   const cold = await patientWrites(phone(), "hello? (2 days ago)");
   await prisma.conversation.update({ where: { id: cold.id }, data: { awaitingReplySince: new Date(Date.now() - 48 * 60 * MIN), lastMessageAt: new Date(Date.now() - 48 * 60 * MIN) } });
   const w2 = await call(sup.getConversations, q({ filter: "waiting" }));
-  const c2 = await call(sup.getConversations, q({ filter: "cold" }));
-  check("a wait older than a day is not in 'waiting'…", !w2.body.data.some((r) => r.id === cold.id));
-  check("…it's in 'gone cold'", c2.body.data.some((r) => r.id === cold.id));
+  const c2 = await call(sup.getConversations, q({ filter: "waiting", wait: "gt1d" }));
+  check("a wait older than a day is in 'waiting'…", w2.body.data.some((r) => r.id === cold.id));
+  check("…and its 'over a day' filter shows only those", c2.body.data.some((r) => r.id === cold.id) && !c2.body.data.some((r) => r.id === short.id));
   const ov2 = await call(sup.getOverview, q({}));
-  // The Waiting count is exactly the Waiting tab (patients) — the cold one isn't in it.
-  check("…and counted as gone cold, not as waiting", ov2.body.data.kpis.goneCold >= 1 && ov2.body.data.kpis.waiting === w2.body.pagination.total, JSON.stringify(ov2.body.data.kpis) + ` / tab ${w2.body.pagination.total}`);
+  // The Waiting count is exactly the Waiting tab (patients), the cold one included.
+  check("…and counted as waiting, and as gone cold", ov2.body.data.kpis.goneCold >= 1 && ov2.body.data.kpis.waiting === w2.body.pagination.total, JSON.stringify(ov2.body.data.kpis) + ` / tab ${w2.body.pagination.total}`);
 
   // The same patient on a second line: one row, the other chat attached.
   const second = await prisma.whatsAppNumber.create({ data: { label: "Supervision check B", phoneNumberId: PNID + "_b", wabaId: "waba_sv", tokenEnvKey: "WHATSAPP_TOKEN_SUPERVISIONCHECK" } });
@@ -231,7 +233,8 @@ async function supervisionViews(convId) {
   const all = await call(sup.getConversations, req(supervisor, { query: { filter: "waiting" } }));
   const rowsFor = all.body.data.filter((r) => r.customer.id === long.customerId);
   check("a patient on two lines is ONE row", rowsFor.length === 1, `${rowsFor.length} rows`);
-  check("…with the other line's chat attached", rowsFor[0]?.otherChats?.some((o) => o.id === twin.id && o.whatsappNumber.id === second.id));
+  // The longer wait (the second line) is the row.
+  check("…with the other line's chat attached", rowsFor[0]?.id === twin.id && rowsFor[0]?.otherChats?.some((o) => o.id === long.id && o.whatsappNumber.id === ctx.number.id));
   const tl2 = await call(sup.getConversationTimeline, req(supervisor, { params: { id: String(long.id) } }));
   check("…and the detail pane lists their chat on the other line", tl2.body.data.otherChats.some((o) => o.id === twin.id));
 
