@@ -3,6 +3,8 @@ const protect = require("../../middleware/auth");
 const requirePermission = require("../../middleware/permissions");
 const { getOverview, getConversations, getCounts, getFilterOptions, getConversationTimeline, getOlderMessages, getSeenBy, getActivity } = require("./supervision.controller");
 
+const { assignMany } = require("./assign.controller");
+
 const router = express.Router();
 
 // Supervisors (team:supervise) and admins. Across all numbers — not scoped by
@@ -18,9 +20,11 @@ router.get("/conversations/:id/messages", getOlderMessages);
 // Who opened a colleague's chat (supervisors and admins only).
 router.get("/conversations/:id/seen-by", getSeenBy);
 router.get("/activity", getActivity);
-// Move one person's open chats to a colleague / the queue.
 // Acting on chats, not just watching: needs conversation:assign, so a
 // read-only role (DIRECTOR) holding team:supervise can't move anyone's chats.
+// Give the ticked chats to one person.
+router.post("/assign", requirePermission("conversation:assign"), assignMany);
+// Move one person's open chats to a colleague / the queue.
 router.post("/hand-over", requirePermission("conversation:assign"), async (req, res, next) => {
   try {
     const AppError = require("../../utils/AppError");

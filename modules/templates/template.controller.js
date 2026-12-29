@@ -7,6 +7,7 @@ const numbers = require("../../utils/whatsappNumbers");
 const { emitToNumber } = require("../../utils/socket");
 const logAudit = require("../../utils/audit");
 const { saveOutgoing, undoTake } = require("../../utils/sendGate");
+const { nextFor } = require("../../utils/autoAssign");
 const { staffReplyData } = require("../../utils/followUp");
 const { roleHasPermission } = require("../../config/permissions");
 const { handOffOnAgentReply } = require("../../utils/flowEngine");
@@ -950,6 +951,7 @@ const sendTemplate = async (req, res, next) => {
 
     emitToNumber(conversation.whatsappNumberId, "message.created", { message, conversationId });
     emitToNumber(conversation.whatsappNumberId, "conversation.updated", { conversationId });
+    if (message.status === "SENT") nextFor(req.user);
 
     res.status(201).json({ success: true, data: message });
   } catch (err) {

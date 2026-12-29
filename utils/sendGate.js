@@ -9,11 +9,15 @@
 //   1. A colleague wrote in this chat after the sender started writing
 //      → stopped (COLLEAGUE_REPLIED). They read it first, then decide. This
 //      holds for supervisors and admins too. Your own messages never stop you.
-//   2. Nobody owns the chat, or it was resolved → it becomes the sender's.
-//   3. Someone else owns it:
-//        their agent is offline and the patient is waiting → the sender takes it over
+//   2. The chat is in Waiting and the sender is an agent it wasn't given to
+//      → refused (CHAT_WAITING). A supervisor writing in it takes it.
+//   3. Nobody owns the chat, or it was resolved → it becomes the sender's.
+//   4. Someone else owns it:
 //        an agent writing while the owner is online → refused (OWNER_ONLINE)
 //        otherwise → only with an explicit "reply anyway" (ASSIGNED_TO_OTHER)
+//
+// Answering also makes a chat that was given automatically theirs for good: it
+// no longer moves on for not being answered (utils/autoAssign.js).
 //
 // Admins never own chats (utils/conversationAssignment.js): they send without
 // taking it, and a resolved chat they write in stays resolved.
@@ -24,7 +28,7 @@ const prisma = require("../config/prisma");
 const AppError = require("./AppError");
 const logAudit = require("./audit");
 const { emitToNumber } = require("./socket");
-const { ASSIGNEE_SELECT, canOwnChats, leadsTeam } = require("./conversationAssignment");
+const { ASSIGNEE_SELECT, canOwnChats, leadsTeam, assertMayOpen } = require("./conversationAssignment");
 const { assertMayReply } = require("./replyGuards");
 
 // A browser that doesn't say what it last showed (an old tab, the Contacts
@@ -64,6 +68,7 @@ function howItIsTaken(chat, user, confirmed) {
   const ownerId = chat.assignedAgentId;
   const wasResolved = chat.status === "RESOLVED";
   if (ownerId === Number(user.id)) return wasResolved ? "reopened" : null;
+  assertMayOpen(chat, user);
   if (!canOwnChats(user.role)) {
     assertMayReply(chat, user, confirmed);
     return null;
@@ -102,7 +107,7 @@ async function saveOutgoing({ conversation, user, lastSeenMessageId, confirmed, 
       const chat = await tx.conversation.findUnique({
         where: { id },
         select: {
-          status: true, assignedAgentId: true, assignedAt: true, awaitingReplySince: true,
+          status: true, assignedAgentId: true, assignedAt: true, assignedAuto: true, awaitingReplySince: true,
           assignedAgent: { select: { ...ASSIGNEE_SELECT, status: true, isActive: true } },
         },
       });
@@ -111,9 +116,11 @@ async function saveOutgoing({ conversation, user, lastSeenMessageId, confirmed, 
       if (how) {
         await tx.conversation.update({
           where: { id },
-          data: { assignedAgentId: userId, assignedAt: new Date(), ...(chat.status === "RESOLVED" ? { status: "OPEN" } : {}) },
+          data: { assignedAgentId: userId, assignedAt: new Date(), assignedAuto: false, ...(chat.status === "RESOLVED" ? { status: "OPEN" } : {}) },
           select: { id: true },
         });
+      } else if (chat.assignedAuto && chat.assignedAgentId === userId) {
+        await tx.conversation.update({ where: { id }, data: { assignedAuto: false }, select: { id: true } });
       }
       return { message: await tx.message.create({ data, ...(include ? { include } : {}) }), taken: how, before: chat };
     },
@@ -154,12 +161,12 @@ function announceTaken(conversation, user, taken, before) {
 // The send failed: a message that never reached the patient doesn't keep the
 // chat. Only if it's still theirs.
 async function undoTake(conversation, user, { taken, before }) {
-  if (!taken) return;
+  if (!taken && !before.assignedAuto) return;
   const { count } = await prisma.conversation.updateMany({
     where: { id: conversation.id, assignedAgentId: Number(user.id) },
-    data: { assignedAgentId: before.assignedAgentId, assignedAt: before.assignedAt, status: before.status },
+    data: { assignedAgentId: before.assignedAgentId, assignedAt: before.assignedAt, assignedAuto: before.assignedAuto, status: before.status },
   });
-  if (!count) return;
+  if (!count || !taken) return;
   const conversationId = conversation.id;
   emitToNumber(conversation.whatsappNumberId, "conversation.assigned", {
     conversationId, agentId: before.assignedAgentId, agentUsername: before.assignedAgent?.username || null,

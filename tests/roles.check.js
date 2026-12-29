@@ -111,6 +111,7 @@ const ENDPOINTS = [
   ["GET", "/api/supervision/reports/team", "team:supervise"],
   ["GET", "/api/supervision/reports/campaigns", ["team:supervise", "campaign:read"]],
   ["GET", "/api/supervision/counts", "team:supervise"],
+  ["POST", "/api/supervision/assign", ["team:supervise", "conversation:assign"]],
   ["GET", "/api/supervision/filter-options", "team:supervise"],
   ["GET", "/api/supervision/reports/chats", "team:supervise"],
   // chat outcome + notes

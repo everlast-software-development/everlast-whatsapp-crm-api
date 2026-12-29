@@ -4,6 +4,7 @@
 
 const { roleHasPermission } = require("../config/permissions");
 const AppError = require("./AppError");
+const { isWaiting } = require("./chatPlaces");
 
 // The fields every assignment response and socket event carries about the owner.
 const ASSIGNEE_SELECT = { id: true, name: true, username: true };
@@ -33,6 +34,24 @@ function isAssignable(user) {
 
 const leadsTeam = (user) => roleHasPermission(user?.role, "team:supervise");
 const ownerName = (owner) => (owner ? owner.name || owner.username : "a colleague");
+
+// ── Who may open a chat ─────────────────────────────────────────────────────
+// Agents see who is in Waiting — name, reason, how long — but can't read or
+// answer them: each patient goes to one agent, automatically or by a supervisor,
+// so nobody picks and chooses. Supervisors and admins open everything, and an
+// agent always opens their own chats. Every other chat is open to read.
+
+/** Whether this chat is closed to `user`. Needs PLACE_FIELDS (utils/chatPlaces.js). */
+const isLocked = (conversation, user) => !leadsTeam(user) && conversation.assignedAgentId !== Number(user?.id) && isWaiting(conversation);
+
+function assertMayOpen(conversation, user) {
+  if (!isLocked(conversation, user)) return;
+  throw new AppError(
+    "This patient is in Waiting. The chat opens for the agent it is given to.",
+    403,
+    "CHAT_WAITING",
+  );
+}
 
 /**
  * Throws unless `user` may change this chat's follow-up or status.
@@ -89,5 +108,5 @@ function assertMayAssign(conversation, user, targetId, { confirmTakeover = false
 
 module.exports = {
   ASSIGNEE_SELECT, isAssignable, canOwnChats,
-  leadsTeam, assertMayChangeChat, assertMayAssign,
+  leadsTeam, isLocked, assertMayOpen, assertMayChangeChat, assertMayAssign,
 };

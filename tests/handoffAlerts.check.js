@@ -8,6 +8,7 @@
 
 require("dotenv").config({ path: __dirname + "/../config.env", quiet: true });
 const prisma = require("../config/prisma");
+require("../utils/appSettings").overrideSettingForTest("chatAssigning", { enabled: false }); // the team in this database gets none of these chats
 const numbers = require("../utils/whatsappNumbers");
 const { receiveWhatsAppMessage } = require("../modules/webhooks/webhook.controller");
 const conv = require("../modules/conversations/conversation.controller");
@@ -49,10 +50,13 @@ async function main() {
       return u;
     };
     const agent = await user("ha_agent", "AGENT");
+    const lead = await user("ha_lead", "SUPERVISOR");
     const number = await prisma.whatsAppNumber.create({ data: { label: "handoff check", phoneNumberId: PNID, wabaId: "waba_handoff_check", displayPhoneNumber: "+999777000000", tokenEnvKey: "WHATSAPP_TOKEN_HANDOFF_CHECK" } });
     made.number = number.id;
     numbers.invalidate();
-    const mine = async () => (await listAs(agent)).filter((a) => a.whatsappNumberId === number.id);
+    const seenBy = async (u) => (await listAs(u)).filter((a) => a.whatsappNumberId === number.id);
+    // Nobody has the chat yet: the supervisor is who can do something about it.
+    const mine = () => seenBy(lead);
 
     // A chat whose flow is waiting for an answer, with "hand to the team" next.
     await patientWrites("hello");
@@ -76,6 +80,7 @@ async function main() {
     const first = list[0];
     check("with nobody online, the request is there for someone who logs in later",
       list.length === 1 && first.conversationId === c.id && first.agentId === null, JSON.stringify(first));
+    check("not for an agent, who can't open a chat in Waiting", (await seenBy(agent)).length === 0);
     check("it says which flow and what about", first?.flowName === flow.name && first?.interest === "Laser");
 
     await patientWrites("anyone there?");
@@ -83,7 +88,11 @@ async function main() {
     check("the patient writing again keeps the same alert", list.length === 1 && list[0].at === first?.at);
 
     await prisma.conversation.update({ where: { id: c.id }, data: { assignedAgentId: agent.id } });
-    check("it shows who has the chat now", (await mine())[0]?.agentUsername === "ha_agent");
+    check("given to an agent: it is on their list", (await seenBy(agent))[0]?.agentUsername === "ha_agent");
+    check("and on the supervisor's while that agent is offline", (await mine())[0]?.agentUsername === "ha_agent");
+    await prisma.user.update({ where: { id: agent.id }, data: { status: "ONLINE" } });
+    check("not once they are here", (await mine()).length === 0);
+    await prisma.conversation.update({ where: { id: c.id }, data: { assignedAgentId: null } });
 
     await staffReplied(c.id);
     check("a reply ends it", (await mine()).length === 0);

@@ -1,6 +1,7 @@
-// Call center check: where a chat goes (Waiting, My chats, Browsing), who may
-// write in it, and what the team sees — driving the REAL webhook, flow engine,
-// send, resolve, inbox and supervision handlers with Meta faked.
+// Call center check: where a chat goes (Waiting, My chats, Browsing), who it is
+// given to, who may open it and write in it, and what the team sees — driving
+// the REAL webhook, flow engine, send, resolve, inbox and supervision handlers
+// with Meta faked.
 //
 // Creates only its own tagged rows (a throwaway number, phones starting TAG,
 // users named cc_*) and deletes exactly those in a finally block.
@@ -25,6 +26,13 @@ const { receiveWhatsAppMessage } = require("../modules/webhooks/webhook.controll
 const { sendMessage } = require("../modules/messages/message.controller");
 const conv = require("../modules/conversations/conversation.controller");
 const sup = require("../modules/supervision/supervision.controller");
+const { assignMany } = require("../modules/supervision/assign.controller");
+const { handOver } = require("../utils/handOver");
+const { searchMessages } = require("../modules/messages/message.controller");
+const openChat = require("../middleware/openChat");
+const assigning = require("../utils/autoAssign");
+const { noteTyping } = require("../utils/chatPresence");
+const { overrideSettingForTest } = require("../utils/appSettings");
 
 const RESET = "\x1b[0m", G = "\x1b[32m", R = "\x1b[31m", D = "\x1b[90m", B = "\x1b[1m";
 const TAG = "999571";
@@ -83,6 +91,13 @@ const inPlace = async (user, filter, chat, query = {}) => {
   return r.data.some((c) => c.id === chat.id);
 };
 const status = (user, value) => prisma.user.update({ where: { id: user.id }, data: { status: value } });
+const give = (user, chat) => prisma.conversation.update({ where: { id: chat.id }, data: { assignedAgentId: user.id, assignedAt: new Date(), assignedAuto: false } });
+const auto = (on, more = {}) => overrideSettingForTest("chatAssigning", { enabled: on, replyWithinMinutes: 15, ...more });
+// Whether this person can open the chat (every /conversations/:id route goes through it).
+const opens = (user, chat) => new Promise((resolve) => {
+  const id = String(chat.id);
+  openChat({ ...req(user), method: "GET", path: `/${id}/messages` }, {}, (err) => resolve(err ? err.errorCode || err.message : true), id);
+});
 const resolve = (user, chat) => call(conv.changeConversationStatus, req(user, { params: { id: String(chat.id) }, body: { status: "RESOLVED" } }));
 
 // A patient the campaign reached.
@@ -138,13 +153,15 @@ async function browsing({ aya, omar, lead, admin }) {
   check("Browsing filters: campaign, interest, active, can still write", await inView(aya, "browsing", chat, { campaignId: String(campaign.id), interest: "Laser offer", active: "1", canWrite: "1" }));
   check("another interest hides it", !(await inView(aya, "browsing", chat, { interest: "Botox" })));
   check("same place in Supervision", await inPlace(lead, "browsing", chat));
-  const lines = await call(conv.getLineCounts, req(aya));
-  check("browsing isn't unread work", chat.unreadCount > 0 && lines.data.find((l) => l.id === number.id).unreadChats === 0, JSON.stringify(lines.data));
+  const line = async (user) => (await call(conv.getLineCounts, req(user))).data.find((l) => l.id === number.id);
+  check("browsing isn't unread work", chat.unreadCount > 0 && (await line(lead)).unreadChats === 0, JSON.stringify(await line(lead)));
 
   chat = await tapsFlow(chat, "m", "agent", "Talk to us");
   const askedAt = chat.awaitingReplySince;
+  const own = await prisma.conversation.count({ where: { whatsappNumberId: number.id, assignedAgentId: aya.id, status: { not: "RESOLVED" }, awaitingReplySince: { not: null } } });
+  check("the inbox badge: supervisors count who waits, agents their own chats", (await line(lead)).waiting > 0 && (await line(aya)).waiting === own && own < (await line(lead)).waiting, JSON.stringify([await line(lead), await line(aya), own]));
   check("asking for an agent goes to Waiting", (await inView(aya, "waiting", chat, { reason: "asked" })) && !(await inView(aya, "browsing", chat)));
-  check("nobody is given the chat, even when the step names a person", chat.assignedAgentId === null && chat.handedOffAt !== null);
+  check("with automatic assignment off nobody is given the chat, even when the step names a person", chat.assignedAgentId === null && chat.handedOffAt !== null);
   chat = await tapsFlow(chat, "p", "back", "Back");
   check("tapping again keeps them in Waiting with the same waiting time", (await inView(aya, "waiting", chat)) && chat.awaitingReplySince.getTime() === askedAt.getTime());
   check("the bot did answer that tap", chat.lastTap === "Back" && chat.lastSenderType === "BOT", `${chat.lastTap} ${chat.lastSenderType}`);
@@ -155,9 +172,10 @@ async function browsing({ aya, omar, lead, admin }) {
     JSON.stringify(j));
 
   section("After an agent answers");
+  await give(aya, chat);
   await send(aya, chat, "Hello, how can I help?");
   chat = await read(chat.id);
-  check("the first message makes the chat hers", chat.assignedAgentId === aya.id && (await inView(aya, "mine", chat)) && !(await inView(aya, "waiting", chat)));
+  check("answered: in her My chats, out of Waiting", chat.assignedAgentId === aya.id && (await inView(aya, "mine", chat)) && !(await inView(aya, "waiting", chat)));
   const j2 = (await call(conv.getJourney, req(aya, { params: { id: String(chat.id) } }))).data;
   check("the journey says who answered", j2.answered?.by.id === aya.id && !j2.stillWaiting);
   chat = await tapsFlow(chat, "m", "laser", "Laser offer");
@@ -191,7 +209,9 @@ async function browsing({ aya, omar, lead, admin }) {
 
 async function sending({ aya, omar, lead, admin }) {
   section("Two people, one patient");
-  let chat = await writes(phone(), "hello");
+  // Both writing to the same person who is only browsing: nobody has them yet.
+  const b = await reached();
+  let chat = await tapsCampaign(b.phone, b.wamid, "See offers");
   let seen = await lastMessageId(chat);
   const both = await Promise.all([send(aya, chat, "from aya", { lastSeenMessageId: seen }), send(omar, chat, "from omar", { lastSeenMessageId: seen })]);
   const sent = both.filter((r) => r.code === 201);
@@ -216,7 +236,8 @@ async function sending({ aya, omar, lead, admin }) {
   check("and an old browser tab that says nothing", (await send(winner, chat, "me too")).code === "COLLEAGUE_REPLIED");
   check("after reading it, the message goes", (await send(winner, chat, "me too", { lastSeenMessageId: await lastMessageId(chat) })).code === 201);
 
-  const fresh = await writes(phone(), "hi");
+  const b2 = await reached();
+  const fresh = await tapsCampaign(b2.phone, b2.wamid, "See offers");
   seen = await lastMessageId(fresh);
   const adminAndAgent = await Promise.all([send(admin, fresh, "admin", { lastSeenMessageId: seen }), send(aya, fresh, "agent", { lastSeenMessageId: seen })]);
   check("an admin and an agent together: one message goes out", adminAndAgent.filter((r) => r.code === 201).length === 1, adminAndAgent.map((r) => r.code).join());
@@ -224,6 +245,7 @@ async function sending({ aya, omar, lead, admin }) {
   section("The owner is offline");
   const p = phone();
   let away = await writes(p, "hello");
+  await give(omar, away);
   await send(omar, away, "Hi, Omar here");
   await status(omar, "OFFLINE");
   away = await read(away.id);
@@ -231,19 +253,24 @@ async function sending({ aya, omar, lead, admin }) {
   check("quiet: a colleague is asked first", (await send(aya, away, "x", { lastSeenMessageId: await lastMessageId(away) })).code === "ASSIGNED_TO_OTHER");
   away = await writes(p, "are you there?");
   check("the patient writes: in Waiting for everyone, marked with him", (await inView(aya, "waiting", away, { reason: "away" })) && away.assignedAgentId === omar.id && (await inPlace(lead, "waiting", away)));
-  await send(aya, away, "Hi, this is Aya", { lastSeenMessageId: await lastMessageId(away) });
+  check("a colleague can't answer it from there", (await send(aya, away, "x", { lastSeenMessageId: await lastMessageId(away) })).code === "CHAT_WAITING");
+  await send(lead, away, "Hi, this is the supervisor", { lastSeenMessageId: await lastMessageId(away) });
   away = await read(away.id);
-  check("the first to answer takes it over", away.assignedAgentId === aya.id && !(await inView(omar, "waiting", away)));
+  check("a supervisor who answers takes it over", away.assignedAgentId === lead.id && !(await inView(omar, "waiting", away)));
   await status(omar, "ONLINE");
 
   section("Failed sends and resolved chats");
   const fp = phone();
   let failed = await writes(fp, "hello");
-  fakeMeta.setScript({ [fp]: [{ code: 131026 }, "ok"] });
-  const f = await send(aya, failed, "hello");
+  fakeMeta.setScript({ [fp]: [{ code: 131026 }, { code: 131026 }, "ok"] });
+  const f = await send(lead, failed, "hello");
   failed = await read(failed.id);
-  check("WhatsApp refuses it: the chat isn't hers and still waits", f.data.status === "FAILED" && failed.assignedAgentId === null && failed.awaitingReplySince !== null);
+  check("WhatsApp refuses it: the chat isn't the sender's and still waits", f.data.status === "FAILED" && failed.assignedAgentId === null && failed.awaitingReplySince !== null);
+  await prisma.conversation.update({ where: { id: failed.id }, data: { assignedAgentId: aya.id, assignedAuto: true } });
+  await send(aya, failed, "hello");
+  check("an answer that didn't arrive doesn't make a given chat hers for good", (await read(failed.id)).assignedAuto === true);
   await send(aya, failed, "hello again");
+  check("one that arrived does", (await read(failed.id)).assignedAuto === false);
   await resolve(aya, failed);
   await send(aya, failed, "one more thing");
   failed = await read(failed.id);
@@ -258,6 +285,7 @@ async function sending({ aya, omar, lead, admin }) {
   const list = [];
   for (const x of [p1, p2, p3]) {
     const c = await writes(x, "hello");
+    await give(x === p3 ? omar : aya, c);
     await send(x === p3 ? omar : aya, c, "hi");
     list.push(await read(c.id));
   }
@@ -267,13 +295,205 @@ async function sending({ aya, omar, lead, admin }) {
     many.resolved.join() === String(list[0].id) && many.wroteAgain.join() === String(list[1].id) && many.notYours.join() === String(list[2].id), JSON.stringify(many));
 }
 
+async function closedWaiting({ aya, omar, lead, admin }) {
+  section("Waiting: agents see it, and can't open it");
+  const p = phone();
+  let chat = await writes(p, "my secret question");
+  const row = async (user, view, query = {}) => (await call(conv.getAllConversations, req(user, { query: { view, limit: "100", ...query } }))).data.find((c) => c.id === chat.id);
+  const seen = await row(aya, "waiting");
+  check("an agent sees who waits and since when, not what they wrote", seen?.locked === true && seen.lastMessage === null && seen.customer.phone === p && seen.awaitingReplySince !== null, JSON.stringify(seen));
+  check("nor in All, nor by searching for them", (await row(aya, "all"))?.lastMessage === null && (await row(aya, "all", { search: p }))?.locked === true);
+  const byLink = (await call(conv.getConversation, req(aya, { params: { id: String(chat.id) } }))).data;
+  check("nor from a link", byLink.locked === true && byLink.lastMessage === null);
+  const contact = (await call(conv.createOrGetConversation, req(aya, { body: { customerId: chat.customerId } }))).data;
+  check("nor from Contacts", contact.locked === true && contact.lastMessage === null);
+  check("nor by searching messages", (await call(searchMessages, req(aya, { query: { q: "secret question" } }))).data.length === 0
+    && (await call(searchMessages, req(lead, { query: { q: "secret question" } }))).data.length === 1);
+  check("an agent can't open it; a supervisor and an admin can", (await opens(aya, chat)) === "CHAT_WAITING" && (await opens(lead, chat)) === true && (await opens(admin, chat)) === true);
+  check("an agent can't answer it", (await send(aya, chat, "hi")).code === "CHAT_WAITING" && (await read(chat.id)).assignedAgentId === null);
+  const many = (await call(conv.resolveMany, req(aya, { body: { chats: [{ id: chat.id, lastCustomerMessageAt: chat.lastCustomerMessageAt }] } }))).data;
+  check("an agent can't resolve it", many.resolved.length === 0 && many.notYours.join() === String(chat.id), JSON.stringify(many));
+  check("the supervisor's row has the message", (await row(lead, "waiting"))?.lastMessage === "my secret question" && !(await row(lead, "waiting")).locked);
+
+  const routes = require("../modules/conversations/conversation.routes").stack.filter((l) => l.route?.path.startsWith("/:id"));
+  check("every route of one chat goes through that rule", routes.length > 12 && require("../modules/conversations/conversation.routes").params.id?.includes(openChat));
+
+  await give(aya, chat);
+  check("given to her: she opens and answers it", (await opens(aya, chat)) === true && (await send(aya, chat, "hello")).code === 201);
+  chat = await writes(p, "thanks");
+  check("a colleague can read it while she is here", (await opens(omar, chat)) === true && (await row(omar, "all")).lastMessage === "thanks");
+  await status(aya, "OFFLINE");
+  check("and not while she is offline and the patient waits, though she can", (await opens(omar, chat)) === "CHAT_WAITING" && (await opens(aya, chat)) === true);
+  await status(aya, "ONLINE");
+}
+
+async function givingChats({ aya, omar, lead, admin }) {
+  section("Chats are given to agents");
+  const chatIds = async () => (await prisma.conversation.findMany({ where: { whatsappNumberId: number.id }, select: { id: true } })).map((c) => c.id);
+  // A clean start: nobody waits on anyone.
+  const clean = async () => prisma.conversation.updateMany({ where: { whatsappNumberId: number.id }, data: { status: "RESOLVED", awaitingReplySince: null, assignedAgentId: null, assignedAuto: false } });
+  const owner = async (chat) => (await read(chat.id)).assignedAgentId;
+  const ageBy = (chat, minutes) => {
+    const at = new Date(Date.now() - minutes * 60_000);
+    return prisma.conversation.update({ where: { id: chat.id }, data: { assignedAt: at, awaitingReplySince: at } });
+  };
+  await clean();
+  auto(true);
+  assigning.limitForTest({ numberId: number.id, userIds: made.users, awayMs: 0, settleMs: 0 });
+
+  const p1 = phone();
+  const c1 = await writes(p1, "one");
+  const c2 = await writes(phone(), "two");
+  const first = await owner(c1), second = await owner(c2);
+  check("two patients: one agent each, never the supervisor or the admin", new Set([first, second]).size === 2 && [first, second].every((id) => [aya.id, omar.id].includes(id)), `${first} ${second}`);
+  check("until they answer it may still move on", (await read(c1.id)).assignedAuto === true);
+  const [one, two] = first === aya.id ? [aya, omar] : [omar, aya];
+  check("it's in their My chats, not in Waiting", (await inView(one, "mine", c1)) && !(await inView(two, "waiting", c1)));
+
+  await send(one, c1, "hi", { lastSeenMessageId: await lastMessageId(c1) });
+  check("answering makes it theirs", (await read(c1.id)).assignedAuto === false);
+  // One has answered everyone and resolved nobody; two still has someone waiting.
+  const c3 = await writes(phone(), "three");
+  check("the next patient goes to whoever has nobody waiting, resolved or not", (await owner(c3)) === one.id);
+  await writes(p1, "another question");
+  check("a patient writing again stays with their agent", (await owner(c1)) === one.id);
+
+  await status(one, "ON_BREAK");
+  const c4 = await writes(phone(), "four");
+  check("nobody on a break is given one", (await owner(c4)) === two.id);
+  await status(two, "ON_BREAK");
+  const c5 = await writes(phone(), "five"), c6 = await writes(phone(), "six"), c7 = await writes(phone(), "seven");
+  check("nobody online: they stay in Waiting", (await owner(c5)) === null && (await inView(lead, "waiting", c5)));
+  const old = await writes(phone(), "old");
+  await prisma.conversation.update({ where: { id: old.id }, data: { lastCustomerMessageAt: new Date(Date.now() - 25 * 3600_000), awaitingReplySince: new Date(Date.now() - 25 * 3600_000) } });
+  await clean2([c1, c2, c3, c4]);
+  await status(one, "ONLINE");
+  await assigning.shareWaiting();
+  check("an agent comes online: the longest wait first, one at a time", (await owner(c5)) === one.id && (await owner(c6)) === null, `${await owner(c5)} ${await owner(c6)}`);
+  check("past the 24-hour window it's left for the supervisor", (await owner(old)) === null);
+  await send(one, c5, "hi", { lastSeenMessageId: await lastMessageId(c5) });
+  await wait(250);
+  check("once they answer, the next one comes at once", (await owner(c6)) === one.id && (await owner(c7)) === null);
+  await resolve(one, await read(c6.id));
+  await wait(250);
+  check("the same after resolving", (await owner(c7)) === one.id);
+
+  section("Nobody answers");
+  await status(two, "ONLINE");
+  await ageBy(c7, 14);
+  await assigning.moveUnanswered();
+  check("before 15 minutes it stays", (await owner(c7)) === one.id);
+  await ageBy(c7, 16);
+  noteTyping(c7.id);
+  await assigning.moveUnanswered();
+  check("not while the answer is being typed", (await owner(c7)) === one.id);
+  const c8 = await writes(phone(), "eight");
+  await prisma.conversation.update({ where: { id: c8.id }, data: { assignedAgentId: one.id } });
+  await ageBy(c8, 16);
+  await assigning.moveUnanswered();
+  check("after 15 minutes it goes to the other agent", (await owner(c8)) === two.id && (await read(c8.id)).assignedAuto === true);
+  const late = await send(one, c8, "sorry, I'm late", { lastSeenMessageId: await lastMessageId(c8) });
+  check("the first agent, answering late, is told who has it", late.code === "OWNER_ONLINE", String(late.code));
+  await ageBy(c8, 16);
+  await assigning.moveUnanswered();
+  check("it doesn't go straight back", (await owner(c8)) === two.id);
+  const c9 = await writes(phone(), "nine");
+  await give(two, c9);
+  await ageBy(c9, 60);
+  await assigning.moveUnanswered();
+  check("one a supervisor gave by hand isn't moved for that", (await owner(c9)) === two.id);
+  auto(true, { replyWithinMinutes: 0 });
+  await prisma.conversation.update({ where: { id: c9.id }, data: { assignedAuto: true } });
+  await assigning.moveUnanswered();
+  check("0 minutes: never moved", (await owner(c9)) === two.id);
+  auto(true);
+
+  section("Their agent has left");
+  await clean();
+  const p10 = phone();
+  let c10 = await writes(p10, "ten");
+  await give(two, c10);
+  await send(two, c10, "hi", { lastSeenMessageId: await lastMessageId(c10) });
+  await prisma.user.update({ where: { id: two.id }, data: { status: "OFFLINE", lastActiveAt: new Date() } });
+  await assigning.moveUnanswered();
+  check("a quiet chat stays theirs", (await owner(c10)) === two.id);
+  c10 = await writes(p10, "are you there?");
+  await assigning.moveUnanswered();
+  check("the patient writes: it goes to an agent who is here", (await owner(c10)) === one.id);
+  const c11 = await writes(phone(), "eleven");
+  await prisma.conversation.update({ where: { id: c11.id }, data: { assignedAgentId: two.id, assignedAt: new Date(), assignedAuto: false } });
+  await prisma.user.update({ where: { id: two.id }, data: { lastActiveAt: new Date(Date.now() - 3600_000) } });
+  await assigning.moveUnanswered();
+  check("a chat given to them on purpose while away is kept for them", (await owner(c11)) === two.id);
+  assigning.limitForTest({ numberId: number.id, userIds: made.users, awayMs: 60_000, settleMs: 0 });
+  await prisma.conversation.update({ where: { id: c11.id }, data: { assignedAuto: true } });
+  await assigning.moveUnanswered();
+  check("gone for a moment isn't gone", (await owner(c11)) === two.id);
+  assigning.limitForTest({ numberId: number.id, userIds: made.users, awayMs: 0, settleMs: 0 });
+
+  section("Flows and campaigns");
+  await clean();
+  await status(two, "ONLINE");
+  const a = await reached();
+  let chat = await tapsCampaign(a.phone, a.wamid, "See offers");
+  check("someone only tapping isn't given to anyone", chat.assignedAgentId === null && (await inView(one, "browsing", chat)));
+  await assigning.shareWaiting();
+  check("nor in the next round", (await owner(chat)) === null);
+  chat = await tapsFlow(chat, "m", "agent", "Talk to us");
+  check("asking for an agent gives them one", [one.id, two.id].includes(chat.assignedAgentId) && chat.assignedAuto === true, String(chat.assignedAgentId));
+  const typed = await reached();
+  await tapsCampaign(typed.phone, typed.wamid, "See offers");
+  const t = await writes(typed.phone, "how much is it?");
+  check("so does typing what the flow can't answer", [one.id, two.id].includes(t.assignedAgentId), String(t.assignedAgentId));
+  const s = await reached();
+  check("a STOP gives nobody", (await writes(s.phone, "STOP")).assignedAgentId === null);
+
+  section("The supervisor gives chats by hand");
+  await clean();
+  auto(false);
+  const list = [];
+  for (const text of ["a", "b", "c"]) list.push(await writes(phone(), text));
+  check("switched off: nobody is given anything", (await Promise.all(list.map(owner))).every((id) => id === null));
+  await give(two, list[2]); // moved since the supervisor's screen was loaded
+  const ask = (body, user = lead) => call(assignMany, req(user, { body }));
+  const screen = list.map((c) => ({ id: c.id, agentId: null }));
+  const done = (await ask({ agentId: one.id, chats: screen })).data;
+  check("the ticked chats go to the chosen agent", done.assigned.length === 2 && (await owner(list[0])) === one.id && (await owner(list[1])) === one.id, JSON.stringify(done));
+  check("one that moved meanwhile is left and reported", done.changed.join() === String(list[2].id) && (await owner(list[2])) === two.id);
+  check("by hand: not taken back for being slow", (await read(list[0].id)).assignedAuto === false);
+  await wait(300);
+  const log = await prisma.auditLog.findFirst({ where: { targetType: "conversation", targetId: list[0].id, action: "conversation.assigned" } });
+  check("the history says who gave it", log?.actorUsername === lead.username && log.details.agentUsername === one.username, JSON.stringify(log?.details));
+  check("not to an admin, a wrong person or nothing", (await ask({ agentId: admin.id, chats: screen })).code === "NOT_ASSIGNABLE" && (await ask({ agentId: 0, chats: screen })).code === 400 && (await ask({ agentId: one.id, chats: [] })).code === 400);
+  auto(true);
+  await status(two, "ONLINE");
+  const back = await call(conv.assignConversation, req(lead, { params: { id: String(list[0].id) }, body: { agentId: null } }));
+  await wait(250);
+  check("let go with the patient waiting: the other agent gets it", back.code === 200 && (await owner(list[0])) === two.id, String(await owner(list[0])));
+  await handOver(one.id, null, one, { reason: "end of shift" });
+  await wait(400);
+  check("end of shift: their waiting patient goes to a colleague", (await owner(list[1])) === two.id, String(await owner(list[1])));
+
+  auto(false);
+  assigning.limitForTest(null);
+  check("nothing outside this check was given out", (await prisma.conversation.count({ where: { assignedAgentId: { in: made.users }, id: { notIn: await chatIds() } } })) === 0);
+}
+// Off the agents' hands, still there.
+const clean2 = (chats) => prisma.conversation.updateMany({ where: { id: { in: chats.map((c) => c.id) } }, data: { status: "RESOLVED", awaitingReplySince: null, assignedAgentId: null } });
+
 async function supervision({ aya, omar, lead, admin }) {
   section("Counts and the team");
+  // One of Aya's own that she answered and hasn't resolved.
+  const answered = await writes(phone(), "thank you");
+  await give(aya, answered);
+  await send(aya, answered, "you're welcome");
   const q = { query: { numberId: String(number.id) } };
   const over = (await call(sup.getOverview, { ...req(lead), ...q })).data;
   const counts = (await call(conv.getConversationCounts, req(aya))).data;
   const total = async (filter) => (await call(sup.getConversations, { ...req(lead), query: { ...q.query, filter } })).body.pagination.total;
   check("Waiting is the same number everywhere", over.kpis.waiting === counts.waiting && (await total("waiting")) === counts.waiting, `${over.kpis.waiting} ${counts.waiting}`);
+  const everything = await prisma.conversation.count({ where: { whatsappNumberId: number.id, hiddenUntilReply: false } });
+  check("All has its number too", counts.all === everything && counts.all > counts.waiting, `${counts.all} ${everything}`);
   check("so is Browsing", over.kpis.browsing === counts.browsing && (await total("browsing")) === counts.browsing, `${over.kpis.browsing} ${counts.browsing}`);
   const card = over.agents.find((a) => a.id === aya.id);
   const quiet = await prisma.conversation.count({ where: { whatsappNumberId: number.id, assignedAgentId: aya.id, status: { not: "RESOLVED" }, awaitingReplySince: null } });
@@ -310,8 +530,8 @@ async function supervision({ aya, omar, lead, admin }) {
   // Every tab shows its number before it is opened, and it is the number of
   // rows the tab then lists.
   const TABS = ["waiting", "with_agents", "browsing", "follow_up", "resolved", "all"];
-  const phone = chat.customer.phone;
-  for (const [name, extra] of [["everyone", {}], ["one agent", { agentId: String(aya.id) }], ["no agent", { agentId: "unassigned" }], ["a period", { days: "1" }], ["a search", { search: phone }]]) {
+  const theirPhone = chat.customer.phone;
+  for (const [name, extra] of [["everyone", {}], ["one agent", { agentId: String(aya.id) }], ["no agent", { agentId: "unassigned" }], ["a period", { days: "1" }], ["a search", { search: theirPhone }]]) {
     const query = { ...q.query, ...extra };
     const counts = (await call(sup.getCounts, { ...req(lead), query })).data;
     const listed = {};
@@ -357,9 +577,12 @@ async function cleanUp() {
   console.log = (...a) => { if (!/^(Webhook|\[)/.test(String(a[0]))) log(...a); };
   try {
     const people = await setup();
+    auto(false);
     await browsing(people);
     await sending(people);
+    await closedWaiting(people);
     await supervision(people);
+    await givingChats(people);
   } catch (err) {
     check("check ran without crashing", false, err.stack || err.message);
   } finally {

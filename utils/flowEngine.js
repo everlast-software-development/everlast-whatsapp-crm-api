@@ -21,9 +21,10 @@
 const prisma = require("../config/prisma");
 const numbers = require("./whatsappNumbers");
 const { sendWhatsAppMessage, sendTypingIndicator } = require("./whatsappClient");
-const { emitToNumber, emitToNumberStaff } = require("./socket");
+const { autoAssign } = require("./autoAssign");
+const { emitToNumber } = require("./socket");
 const { handedToTeam } = require("./followUp");
-const { saveHandoffAlert } = require("./handoffAlert");
+const { saveHandoffAlert, announceHandoff } = require("./handoffAlert");
 const logAudit = require("./audit");
 const { logError } = require("./errorLog");
 const { nextNodeId, nodeById } = require("./flowGraph");
@@ -278,36 +279,28 @@ async function sendBot(ctx, { kind, text, mediaType, mediaUrl, footer, header, b
 }
 
 /**
- * Hand a chat to the team: the patient is waiting for a person from now on, and
- * everyone who can reply on the line is alerted ("flow.handoff", shown by the
- * frontend's HandoffNotifier). `alert` is merged into the event: who handed
- * over and why (the flow's name and the patient's interest).
- *
- * Nobody is given the chat: it sits in Waiting, and the first agent to write in
- * it has it. One that already has an owner stays theirs.
+ * Hand a chat to the team: the patient is waiting for a person from now on. A
+ * chat that already has an owner stays theirs; otherwise it goes to an online
+ * agent (utils/autoAssign.js), or waits in Waiting when there is none. Whoever
+ * should act on it is alerted ("flow.handoff", shown by the frontend's
+ * HandoffNotifier). `alert` is merged into the event: who handed over and why
+ * (the flow's name and the patient's interest).
  */
 async function handToTeam(ctx, { alert = {} } = {}) {
-  const { assignedAgent: agent } = await prisma.conversation.update({
-    where: { id: ctx.conversation.id },
+  const conversationId = ctx.conversation.id;
+  const { assignedAgent } = await prisma.conversation.update({
+    where: { id: conversationId },
     data: { status: "OPEN" },
-    select: { assignedAgent: { select: { id: true, username: true } } },
+    select: { assignedAgent: { select: { id: true, username: true, status: true } } },
   });
-  if (agent) require("./aiAssistant").stop(ctx.conversation.id, "a flow handed it to a person");
-  await handedToTeam(ctx.conversation.id);
-  emitToNumber(ctx.numberId, "conversation.updated", { conversationId: ctx.conversation.id });
-  // Tell the team, wherever they are in the CRM, that a customer is waiting
-  // for a person — with what they were looking at. Saved as well, for whoever
-  // logs in later.
-  const at = await saveHandoffAlert(ctx.conversation.id, alert);
-  emitToNumberStaff(ctx.numberId, "flow.handoff", {
-    conversationId: ctx.conversation.id,
-    customerName: ctx.customer.name || null,
-    customerPhone: ctx.customer.phone,
-    agentId: agent?.id ?? null,
-    agentUsername: agent?.username ?? null,
-    at,
-    ...alert,
-  });
+  await handedToTeam(conversationId);
+  // The alert below tells them, so "New chat for you" isn't sent as well.
+  const agent = assignedAgent || (await autoAssign(conversationId, { reason: "flow hand-off", notify: false }));
+  if (agent) require("./aiAssistant").stop(conversationId, "a flow handed it to a person");
+  emitToNumber(ctx.numberId, "conversation.updated", { conversationId });
+  // Saved as well, for whoever logs in later.
+  const at = await saveHandoffAlert(conversationId, alert);
+  await announceHandoff(ctx.numberId, { conversationId, customerName: ctx.customer.name || null, customerPhone: ctx.customer.phone, at, ...alert }, agent);
 }
 
 async function finish(run, status, extra = {}) {
@@ -433,8 +426,7 @@ async function walk(ctx, run, graph, startNodeId) {
         // Flows saved before then can still contain it and can no longer be
         // re-saved with it, but a live campaign may walk into one. The patient
         // was about to choose a time, so a person takes over — exactly like a
-        // "Hand to agent" step: the chat goes to Waiting and the whole team is
-        // alerted. Nothing is sent from the old step.
+        // "Hand to agent" step. Nothing is sent from the old step.
         const flowRow = await prisma.flow.findUnique({ where: { id: run.flowId }, select: { name: true } });
         await handToTeam(ctx, {
           alert: { flowName: flowRow?.name || "Flow", interest: data.answers.offer || data.answers.category || null },
@@ -464,7 +456,7 @@ async function walk(ctx, run, graph, startNodeId) {
       case "assign": {
         if (d.text) await sendBot(ctx, { kind: "message", text: say(d.text) });
         // Steps saved before 2026-12-29 may still name a person (d.agentId). It
-        // is ignored: chats are never given out, they wait for whoever answers.
+        // is ignored: the chat goes to an agent who is online.
         const flowRow = await prisma.flow.findUnique({ where: { id: run.flowId }, select: { name: true } });
         await handToTeam(ctx, {
           alert: { flowName: flowRow?.name || "Flow", interest: data.answers.offer || data.answers.category || null },

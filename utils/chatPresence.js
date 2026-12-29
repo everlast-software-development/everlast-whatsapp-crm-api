@@ -17,6 +17,16 @@ const VISIT_GAP_MS = 30 * 60 * 1000;
 
 const chatRoom = (conversationId) => `chat:${conversationId}`;
 
+// When someone on the team was last writing in a chat. A chat isn't moved to
+// another agent while its answer is being typed (utils/autoAssign.js).
+const TYPING_MS = 2 * 60 * 1000;
+const lastTyped = new Map();
+function noteTyping(conversationId) {
+  if (lastTyped.size > 1000) for (const [id, at] of lastTyped) if (Date.now() - at > TYPING_MS) lastTyped.delete(id);
+  lastTyped.set(conversationId, Date.now());
+}
+const typedRecently = (conversationId) => Date.now() - (lastTyped.get(conversationId) || 0) < TYPING_MS;
+
 async function recordView({ conversationId, ownerId, userId }) {
   if (!ownerId || ownerId === userId) return;
   const now = new Date();
@@ -39,4 +49,4 @@ async function recordView({ conversationId, ownerId, userId }) {
   });
 }
 
-module.exports = { chatRoom, recordView, VISIT_GAP_MS };
+module.exports = { chatRoom, recordView, noteTyping, typedRecently, VISIT_GAP_MS };

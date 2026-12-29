@@ -4,7 +4,8 @@
 // under the same name.
 //
 //   waiting      the patient needs a person, and no one is there for them: the
-//                chat has no owner, or its owner is offline
+//                chat has no owner, or its owner is offline. Agents see who is
+//                there but can't open them (utils/conversationAssignment.js)
 //   with_agents  an agent owns it (that agent's "My chats")
 //   browsing     nobody owns it and nobody is waited for: they only tapped our
 //                buttons and the flow answered
@@ -29,6 +30,14 @@ const OWNER_AWAY = { assignedAgent: { is: { OR: [{ status: "OFFLINE" }, { isActi
 const NOBODY_THERE = { OR: [{ assignedAgentId: null }, OWNER_AWAY] };
 
 const waiting = () => ({ AND: [NOT_RESOLVED, { awaitingReplySince: { not: null } }, NOBODY_THERE] });
+// The same, for one chat already read. Needs PLACE_FIELDS.
+const PLACE_FIELDS = { status: true, awaitingReplySince: true, assignedAgentId: true, assignedAgent: { select: { status: true, isActive: true } } };
+const isWaiting = ({ status, awaitingReplySince, assignedAgent }) =>
+  status !== "RESOLVED" && Boolean(awaitingReplySince) && (!assignedAgent || !assignedAgent.isActive || assignedAgent.status === "OFFLINE");
+// Everything but Waiting, with this person's own chats: what an agent can open.
+const openableBy = (userId) => ({
+  OR: [{ status: "RESOLVED" }, { awaitingReplySince: null }, { assignedAgentId: Number(userId) }, { assignedAgent: { is: { isActive: true, status: { not: "OFFLINE" } } } }],
+});
 const withAgents = () => ({ AND: [NOT_RESOLVED, { assignedAgentId: { not: null } }] });
 const resolved = () => ({ status: "RESOLVED" });
 const followUps = () => ({ AND: [NOT_RESOLVED, { outcome: "FOLLOW_UP" }] });
@@ -118,5 +127,6 @@ async function filterOptions(where) {
 module.exports = {
   NOT_RESOLVED, NOBODY_THERE, UNREAD,
   waiting, withAgents, browsing, followUps, resolved,
+  PLACE_FIELDS, isWaiting, openableBy,
   filterConditions, filterOptions,
 };

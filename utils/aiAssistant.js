@@ -25,17 +25,17 @@
 // if they write again while the store is thinking, that answer isn't sent and
 // the new messages go in the next question.
 //
-// While the AI handles a chat, Conversation.aiActiveAt is set. At hand-over
-// (the store says so, or fails) the chat goes to Waiting with the store's summary.
+// While the AI handles a chat, Conversation.aiActiveAt is set: it isn't given to
+// an agent. At hand-over (the store says so, or fails) it is, with the store's summary.
 // Every turn is recorded in AiReply. Never throws into message intake.
 
 const prisma = require("../config/prisma");
 const { getSetting } = require("./appSettings");
 const numbers = require("./whatsappNumbers");
 const { sendWhatsAppMessage, sendTypingIndicator } = require("./whatsappClient");
-const { emitToNumber, emitToNumberStaff } = require("./socket");
+const { emitToNumber } = require("./socket");
 const { botReplied, handedToTeam } = require("./followUp");
-const { saveHandoffAlert } = require("./handoffAlert");
+const { saveHandoffAlert, announceHandoff } = require("./handoffAlert");
 const { logError } = require("./errorLog");
 const store = require("./storeEvents");
 const linkPreview = require("./linkPreview");
@@ -342,8 +342,8 @@ async function sendAnswer(conversationId, numberId, phone, data) {
   return sent[0];
 }
 
-// To the team: the AI stays quiet here for the quiet time, the patient goes to
-// Waiting, and everyone who can answer on the line is alerted with the reason.
+// To the team: the AI stays quiet here for the quiet time, and the chat goes to
+// an online agent (or stays in Waiting) with the reason.
 async function handOver(conversationId, numberId, summary) {
   await prisma.conversation.update({ where: { id: conversationId }, data: { aiActiveAt: null, aiHandedOffAt: new Date() } });
   await handedToTeam(conversationId);
@@ -354,17 +354,16 @@ async function handOver(conversationId, numberId, summary) {
       .catch(() => {});
   }
   emitToNumber(numberId, "conversation.updated", { conversationId });
-  const conv = await prisma.conversation.findUnique({ where: { id: conversationId }, select: { customer: { select: { name: true, phone: true } } } });
-  emitToNumberStaff(numberId, "flow.handoff", {
-    conversationId,
-    customerName: conv?.customer?.name || null,
-    customerPhone: conv?.customer?.phone || "",
-    agentId: null,
-    agentUsername: null,
-    flowName: "AI assistant",
-    interest: summary || null,
-    at,
+  // The alert below tells them, so "New chat for you" isn't sent as well.
+  await require("./autoAssign").autoAssign(conversationId, { reason: "AI hand-over", notify: false });
+  const conv = await prisma.conversation.findUnique({
+    where: { id: conversationId },
+    select: { customer: { select: { name: true, phone: true } }, assignedAgent: { select: { id: true, username: true, status: true } } },
   });
+  await announceHandoff(numberId, {
+    conversationId, customerName: conv?.customer?.name || null, customerPhone: conv?.customer?.phone || "",
+    flowName: "AI assistant", interest: summary || null, at,
+  }, conv?.assignedAgent);
 }
 
 // One message's text for the store: typed text and button taps; a photo's caption.

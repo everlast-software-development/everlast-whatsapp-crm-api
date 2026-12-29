@@ -61,6 +61,31 @@ const SETTINGS = {
     },
   },
 
+  // Giving each waiting patient to one online agent automatically
+  // (utils/autoAssign.js). Off = they stay in Waiting until a supervisor
+  // assigns them, since agents can't open Waiting. A new key: "autoAssign" is
+  // the setting of the version removed on 2026-12-29.
+  chatAssigning: {
+    // replyWithinMinutes: a chat given automatically and still not answered
+    // this much later moves to another agent (0 = never). A chat someone gave
+    // or took by hand isn't moved for this.
+    defaults: { enabled: true, replyWithinMinutes: 15 },
+    normalise(v, prev = {}) {
+      if (!v || typeof v !== "object") throw new AppError("Send { enabled: true } or { enabled: false }", 400);
+      const out = { enabled: true, replyWithinMinutes: 15, ...prev };
+      if (v.enabled !== undefined) {
+        if (typeof v.enabled !== "boolean") throw new AppError("Send { enabled: true } or { enabled: false }", 400);
+        out.enabled = v.enabled;
+      }
+      if (v.replyWithinMinutes !== undefined) {
+        const m = Number(v.replyWithinMinutes);
+        if (!Number.isInteger(m) || m < 0 || m > 240) throw new AppError("The reply time must be a whole number of minutes from 0 (never) to 240", 400);
+        out.replyWithinMinutes = m;
+      }
+      return out;
+    },
+  },
+
   // The online store's connection (Templates → Website; utils/storeEvents.js).
   // secret: the key the store signs every message with — made and replaced
   // only by POST /api/store/settings/rotate, never typed in. numberId: the line

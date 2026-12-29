@@ -2,7 +2,10 @@ const prisma = require("../../config/prisma");
 const AppError = require("../../utils/AppError");
 const { emitToNumber } = require("../../utils/socket");
 const logAudit = require("../../utils/audit");
-const { ASSIGNEE_SELECT, isAssignable, assertMayAssign, assertMayChangeChat } = require("../../utils/conversationAssignment");
+const { ASSIGNEE_SELECT, isAssignable, leadsTeam, isLocked, assertMayOpen, assertMayAssign, assertMayChangeChat } = require("../../utils/conversationAssignment");
+const { setOwner, tellNewOwner } = require("../../utils/handOver");
+const { autoAssign, nextFor } = require("../../utils/autoAssign");
+const { noteTyping } = require("../../utils/chatPresence");
 const numbers = require("../../utils/whatsappNumbers");
 const { openHandoffAlerts } = require("../../utils/handoffAlert");
 const places = require("../../utils/chatPlaces");
@@ -18,9 +21,10 @@ const VALID_STATUSES = ["OPEN", "PENDING", "RESOLVED"];
 // so a tab's number always matches what clicking it shows.
 const FOLLOW_UP_SET = { outcome: "FOLLOW_UP" };
 const VIEWS = {
-  // Everything, resolved included: what search looks through.
+  // Everything, resolved included: the All tab, and what search looks through.
   all: () => ({}),
-  // Needs a person and nobody is there for them. Longest wait first.
+  // Needs a person and nobody is there for them. Longest wait first. Agents see
+  // these rows but can't open them (asRow, below).
   waiting: places.waiting,
   // Chats I own: those the patient is waiting in first, then the quiet ones. A
   // quiet chat with a date set is in Follow-ups instead.
@@ -54,9 +58,12 @@ const VIEW_FILTERS = ["waiting", "browsing"];
 const ROW = {
   customer: { select: { name: true, phone: true } },
   // status: a chat whose agent is offline says so.
-  assignedAgent: { select: { ...ASSIGNEE_SELECT, status: true } },
+  assignedAgent: { select: { ...ASSIGNEE_SELECT, status: true, isActive: true } },
   lastCampaign: { select: { id: true, name: true } },
 };
+// A row as `user` may see it: one that is closed to them says who is waiting,
+// why and since when, but not what they wrote.
+const asRow = (chat, user) => (isLocked(chat, user) ? { ...chat, lastMessage: null, locked: true } : chat);
 
 const getAllConversations = async (req, res, next) => {
   try {
@@ -112,7 +119,7 @@ const getAllConversations = async (req, res, next) => {
 
     res.status(200).json({
       success: true,
-      data: conversations,
+      data: conversations.map((c) => asRow(c, req.user)),
       pagination: { total, page, limit, totalPages: Math.ceil(total / limit) },
     });
   } catch (err) {
@@ -127,7 +134,7 @@ const getConversation = async (req, res, next) => {
   try {
     const conversation = await prisma.conversation.findUnique({ where: { id: parseInt(req.params.id) || 0 }, include: ROW });
     if (!conversation || conversation.whatsappNumberId !== req.numberId) return next(new AppError("Conversation not found", 404));
-    res.status(200).json({ success: true, data: conversation });
+    res.status(200).json({ success: true, data: asRow(conversation, req.user) });
   } catch (err) {
     next(err);
   }
@@ -139,7 +146,8 @@ const getConversationCounts = async (req, res, next) => {
   try {
     const count = async (view, extra = {}) =>
       prisma.conversation.count({ where: { whatsappNumberId: req.numberId, hiddenUntilReply: false, AND: [await VIEWS[view](req), extra] } });
-    const [waiting, mine, needsReply, browsing, followUps, followUpsDue] = await Promise.all([
+    const [all, waiting, mine, needsReply, browsing, followUps, followUpsDue] = await Promise.all([
+      count("all"),
       count("waiting"),
       count("mine"),
       count("mine", { awaitingReplySince: { not: null } }),
@@ -150,7 +158,7 @@ const getConversationCounts = async (req, res, next) => {
     ]);
     res.status(200).json({
       success: true,
-      data: { waiting, mine, mine_needs_reply: needsReply, browsing, follow_ups: followUps, follow_ups_due: followUpsDue },
+      data: { all, waiting, mine, mine_needs_reply: needsReply, browsing, follow_ups: followUps, follow_ups_due: followUpsDue },
     });
   } catch (err) {
     next(err);
@@ -233,6 +241,7 @@ const sendConversationTyping = async (req, res, next) => {
     if (!conversation || conversation.whatsappNumberId !== req.numberId) {
       return next(new AppError("Conversation not found", 404));
     }
+    noteTyping(id);
     const now = Date.now();
     if (now - (lastTyping.get(id) || 0) < TYPING_REFRESH_MS) return res.status(200).json({ success: true, sent: false });
     if (!windowState(conversation.lastCustomerMessageAt).open) return res.status(200).json({ success: true, sent: false });
@@ -265,29 +274,31 @@ const sendConversationTyping = async (req, res, next) => {
 // links, and the campaigns they received.
 const URL_RE = /https?:\/\/[^\s<>"')\]]+/gi;
 // ─── GET /api/conversations/handoff-alerts ──────────────────────────────────
-// Patients on every line this person may use who asked for a person and are
-// still waiting — so someone who logs in later sees the alerts they missed.
+// Patients on every line this person may use who asked for a person, are still
+// waiting and are theirs to answer (or, for a supervisor, to assign) — so
+// someone who logs in later sees the alerts they missed.
 const getHandoffAlerts = async (req, res, next) => {
   try {
     const lines = (await numbers.getAll()).filter((l) => mayUseNumber(req.user, l));
-    res.status(200).json({ success: true, data: await openHandoffAlerts(lines.map((l) => l.id)) });
+    res.status(200).json({ success: true, data: await openHandoffAlerts(lines.map((l) => l.id), req.user) });
   } catch (err) {
     next(err);
   }
 };
 
 // ─── GET /api/conversations/line-counts ─────────────────────────────────────
-// Every active line at once — so an agent sees that another line has unread
-// chats or waiting patients without switching to it. People only browsing
-// aren't unread work.
+// Every active line at once — so nobody has to switch to another line to see
+// that it has unread chats or patients waiting. People only browsing aren't
+// unread work.
 const getLineCounts = async (req, res, next) => {
   try {
     const lines = (await numbers.getAll()).filter((l) => mayUseNumber(req.user, l));
-    const ids = lines.map((l) => l.id);
-    const [unread, waiting] = await Promise.all([
-      prisma.conversation.groupBy({ by: ["whatsappNumberId"], where: { whatsappNumberId: { in: ids }, ...places.UNREAD }, _count: { _all: true } }),
-      prisma.conversation.groupBy({ by: ["whatsappNumberId"], where: { whatsappNumberId: { in: ids }, ...places.waiting() }, _count: { _all: true } }),
-    ]);
+    // Work this person can do something about: an agent's own chats; for those
+    // who lead the team, everyone's.
+    const mine = leadsTeam(req.user) ? {} : { assignedAgentId: req.user.id };
+    const waitingHere = leadsTeam(req.user) ? places.waiting() : { ...places.NOT_RESOLVED, awaitingReplySince: { not: null } };
+    const perLine = (where) => prisma.conversation.groupBy({ by: ["whatsappNumberId"], where: { whatsappNumberId: { in: lines.map((l) => l.id) }, AND: [where, mine] }, _count: { _all: true } });
+    const [unread, waiting] = await Promise.all([perLine(places.UNREAD), perLine(waitingHere)]);
     const m = (rows) => new Map(rows.map((r) => [r.whatsappNumberId, r._count._all]));
     const u = m(unread), w = m(waiting);
     res.status(200).json({
@@ -478,8 +489,10 @@ const assignConversation = async (req, res, next) => {
     const existing = await prisma.conversation.findUnique({
       where: { id: conversationId },
       select: {
+        id: true,
         whatsappNumberId: true,
         assignedAgentId: true,
+        customer: { select: { name: true, phone: true } },
         // status: a colleague's chat can only be taken over while they're away.
         assignedAgent: { select: { ...ASSIGNEE_SELECT, status: true } },
       },
@@ -488,10 +501,11 @@ const assignConversation = async (req, res, next) => {
       return next(new AppError("Conversation not found", 404));
     }
 
+    let agent = null;
     if (targetId !== null) {
-      const agent = await prisma.user.findUnique({
+      agent = await prisma.user.findUnique({
         where: { id: targetId },
-        select: { id: true, role: true, isActive: true },
+        select: { ...ASSIGNEE_SELECT, role: true, isActive: true },
       });
       if (!agent) return next(new AppError("Agent not found", 404));
       // Only someone who can actually work the conversation: an active account
@@ -536,42 +550,17 @@ const assignConversation = async (req, res, next) => {
     // for themselves while the owner is away, and only once confirmed.
     const takeover = assertMayAssign(existing, req.user, targetId, { confirmTakeover: req.body.confirmTakeover === true });
 
-    // Atomic: only if the owner is still the one just read. Two people
-    // reassigning at the same moment — exactly one wins, the other is told.
-    const { count } = await prisma.conversation.updateMany({
-      where: { id: conversationId, assignedAgentId: existing.assignedAgentId },
-      data: { assignedAgentId: targetId, assignedAt: targetId ? new Date() : null },
-    });
-    if (count === 0) {
+    // Two people reassigning at the same moment — exactly one wins, the other is told.
+    // A take-over: from a colleague who was away (on a break / offline).
+    const changed = await setOwner(existing, agent, req.user, takeover ? { takeover: true, previousAgentStatus: existing.assignedAgent?.status ?? null } : {});
+    if (!changed) {
       const now = await prisma.conversation.findUnique({ where: { id: conversationId }, select: { assignedAgent: { select: ASSIGNEE_SELECT } } });
       return next(changedUnderneath(now?.assignedAgent ?? null));
     }
+    if (agent) tellNewOwner(agent, [existing], req.user);
+    // Let go with the patient still waiting: another agent gets it.
+    else autoAssign(conversationId, { reason: "waiting" });
     const conversation = await prisma.conversation.findUnique({ where: { id: conversationId }, include });
-    // Given to a person: the store's AI stops in this chat.
-    if (targetId !== null) require("../../utils/aiAssistant").stop(conversationId, "assigned to a person");
-
-    emitToNumber(req.numberId, "conversation.assigned", {
-      conversationId,
-      agentId: conversation.assignedAgentId,
-      agentUsername: conversation.assignedAgent?.username || null,
-    });
-    // So the tabs re-evaluate whether this row still belongs.
-    emitToNumber(req.numberId, "conversation.updated", { conversationId });
-
-    logAudit({
-      action: "conversation.assigned",
-      actor: req.user,
-      targetType: "conversation",
-      targetId: conversationId,
-      details: {
-        agentId: conversation.assignedAgentId,
-        agentUsername: conversation.assignedAgent?.username || null,
-        previousAgentId: existing.assignedAgentId,
-        previousAgentUsername: existing.assignedAgent?.username || null,
-        // Taken over from a colleague who was away (on a break / offline).
-        ...(takeover ? { takeover: true, previousAgentStatus: existing.assignedAgent?.status ?? null } : {}),
-      },
-    });
 
     res.status(200).json({ success: true, data: conversation });
   } catch (err) {
@@ -581,8 +570,8 @@ const assignConversation = async (req, res, next) => {
 };
 
 const STATUS_SELECT = {
-  id: true, whatsappNumberId: true, status: true, assignedAgentId: true, lastCustomerMessageAt: true,
-  assignedAgent: { select: ASSIGNEE_SELECT },
+  ...places.PLACE_FIELDS, id: true, whatsappNumberId: true, lastCustomerMessageAt: true,
+  assignedAgent: { select: { ...ASSIGNEE_SELECT, status: true, isActive: true } },
 };
 
 // Resolving closes the matter: nobody is "waiting" on a resolved chat, nobody
@@ -590,7 +579,7 @@ const STATUS_SELECT = {
 // fresh in Waiting (webhook.controller.js).
 const RESOLVED_DATA = {
   awaitingReplySince: null, handedOffAt: null, browsingAt: null, reopenedAt: null,
-  assignedAgentId: null, assignedAt: null,
+  assignedAgentId: null, assignedAt: null, assignedAuto: false,
 };
 
 // Set a chat's status, tell the open screens, and record it. `chat`: STATUS_SELECT.
@@ -650,7 +639,9 @@ const changeConversationStatus = async (req, res, next) => {
       return res.status(200).json({ success: true, data: unchanged });
     }
 
-    res.status(200).json({ success: true, data: await applyStatus(chat, status, req.user) });
+    const updated = await applyStatus(chat, status, req.user);
+    nextFor(req.user);
+    res.status(200).json({ success: true, data: updated });
   } catch (err) {
     if (err.code === "P2025") return next(new AppError("Conversation not found", 404));
     next(err);
@@ -678,6 +669,7 @@ const resolveMany = async (req, res, next) => {
     const notYours = [];
     for (const chat of chats) {
       try {
+        assertMayOpen(chat, req.user);
         assertMayChangeChat(chat, req.user);
       } catch {
         notYours.push(chat.id);
@@ -690,6 +682,7 @@ const resolveMany = async (req, res, next) => {
       await applyStatus(chat, "RESOLVED", req.user);
       resolved.push(chat.id);
     }
+    if (resolved.length) nextFor(req.user);
     res.status(200).json({ success: true, data: { resolved, wroteAgain, notYours } });
   } catch (err) {
     next(err);
@@ -715,10 +708,10 @@ const createOrGetConversation = async (req, res, next) => {
       },
       include: {
         customer: { select: { name: true, phone: true } },
-        assignedAgent: { select: ASSIGNEE_SELECT },
+        assignedAgent: { select: { ...ASSIGNEE_SELECT, status: true, isActive: true } },
       },
     });
-    if (existing) return res.status(200).json({ success: true, data: existing, created: false });
+    if (existing) return res.status(200).json({ success: true, data: asRow(existing, req.user), created: false });
 
     // Create fresh conversation
     const conversation = await prisma.conversation.create({

@@ -22,6 +22,7 @@ fakeMeta.install();
 require("dotenv").config({ path: __dirname + "/../config.env", quiet: true });
 
 const prisma = require("../config/prisma");
+require("../utils/appSettings").overrideSettingForTest("chatAssigning", { enabled: false }); // the team in this database gets none of these chats
 const numbers = require("../utils/whatsappNumbers");
 const { roleHasPermission } = require("../config/permissions");
 const { receiveWhatsAppMessage } = require("../modules/webhooks/webhook.controller");
@@ -87,6 +88,7 @@ async function waitingBookkeeping() {
   check("a second message doesn't restart it (waiting since the first)", c2.awaitingReplySince.getTime() === started);
 
   fakeMeta.reset();
+  await prisma.conversation.update({ where: { id: c1.id }, data: { assignedAgentId: ctx.agent.id } }); // given to them: agents can't answer from Waiting
   const sent = await call(sendMessage, req(ctx.agent, { body: { conversationId: c1.id, content: "Yes! 4pm works?" } }));
   const c3 = await conv(c1.id);
   check("an agent's reply stops it and records the reply time", !sent.error && c3.awaitingReplySince === null && Boolean(c3.lastAgentReplyAt),

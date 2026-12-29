@@ -16,6 +16,7 @@ process.env.WEBHOOK_STATUS_RETRY_MS = "300,1500";
 require("dotenv").config({ path: __dirname + "/../config.env", quiet: true });
 const util = require("util");
 const prisma = require("../config/prisma");
+require("../utils/appSettings").overrideSettingForTest("chatAssigning", { enabled: false }); // the team in this database gets none of these chats
 const numbers = require("../utils/whatsappNumbers");
 const AppError = require("../utils/AppError");
 const errorHandler = require("../middleware/errorHandler");

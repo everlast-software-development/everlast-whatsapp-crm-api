@@ -15,6 +15,7 @@
 
 require("dotenv").config({ path: __dirname + "/../config.env", quiet: true });
 const prisma = require("../config/prisma");
+require("../utils/appSettings").overrideSettingForTest("chatAssigning", { enabled: false }); // the team in this database gets none of these chats
 const numbers = require("../utils/whatsappNumbers");
 const { receiveWhatsAppMessage } = require("../modules/webhooks/webhook.controller");
 const { isAssignable } = require("../utils/conversationAssignment");
@@ -187,7 +188,7 @@ async function main() {
 
     // ── replying claims: two agents at the same moment ──────────────────────
     const convId = recipients.window.conv.id;
-    const chat = await prisma.conversation.update({ where: { id: convId }, data: { assignedAgentId: null } });
+    const chat = await prisma.conversation.update({ where: { id: convId }, data: { assignedAgentId: null, awaitingReplySince: null } }); // not in Waiting, which agents can't answer
     const lastSeen = (await prisma.message.findFirst({ where: { conversationId: convId }, orderBy: { id: "desc" } })).id;
     const reply = (user) =>
       saveOutgoing({ conversation: chat, user, lastSeenMessageId: lastSeen, data: { conversationId: convId, senderType: "AGENT", senderId: user.id, content: "hi", status: "PENDING" } })

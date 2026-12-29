@@ -25,9 +25,9 @@ const numbers = require("./whatsappNumbers");
 const logAudit = require("./audit");
 const { getSetting } = require("./appSettings");
 const { sendWhatsAppMessage } = require("./whatsappClient");
-const { emitToNumber, emitToNumberStaff } = require("./socket");
+const { emitToNumber } = require("./socket");
 const { botReplied, handedToTeam } = require("./followUp");
-const { saveHandoffAlert } = require("./handoffAlert");
+const { saveHandoffAlert, announceHandoff } = require("./handoffAlert");
 const { logError } = require("./errorLog");
 const { groupButtons } = require("./templateValidation");
 const { fillBlanks } = require("./reminderFields");
@@ -305,18 +305,18 @@ async function handleTap({ number, conversation, customer, buttonPayload }) {
       .update({ where: { id: reminder.id }, data: { details: { ...(reminder.details || {}), dok32: { ...dok32Result, at: new Date().toISOString() } } } })
       .catch(() => {});
   } else {
-    // A person must find a new time: waiting, a note, and an alert to the team
-    // (the chat's owner, when it has one).
+    // A person must find a new time: a note, and an online agent (the chat's
+    // owner, when it has one).
     await handedToTeam(conversation.id);
     const note = `Asked to reschedule ${what || "their appointment"} (appointment reminder).`;
     const at = await saveHandoffAlert(conversation.id, { flowName: "Appointment reminder", interest: note });
     await prisma.conversationNote.create({ data: { conversationId: conversation.id, authorId: null, body: note } }).catch(() => {});
-    const owned = await prisma.conversation.findUnique({ where: { id: conversation.id }, select: { assignedAgent: { select: { id: true, username: true } } } });
-    emitToNumberStaff(number.id, "flow.handoff", {
+    await require("./autoAssign").autoAssign(conversation.id, { reason: "Reschedule request", notify: false });
+    const owned = await prisma.conversation.findUnique({ where: { id: conversation.id }, select: { assignedAgent: { select: { id: true, username: true, status: true } } } });
+    await announceHandoff(number.id, {
       conversationId: conversation.id, customerName: customer.name || null, customerPhone: customer.phone,
-      agentId: owned?.assignedAgent?.id ?? null, agentUsername: owned?.assignedAgent?.username ?? null,
       flowName: "Appointment reminder", interest: note, at,
-    });
+    }, owned?.assignedAgent);
   }
   emitToNumber(number.id, "conversation.updated", { conversationId: conversation.id });
   logAudit({ action: "appointment_reminder.answered", actor: null, targetType: "conversation", targetId: conversation.id, details: { reminderId: reminder.id, appointmentId: reminder.appointmentId, kind: reminder.kind, response: action } });

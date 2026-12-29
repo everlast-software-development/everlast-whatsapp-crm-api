@@ -6,6 +6,8 @@ const { mayUseNumber } = require("../middleware/whatsappNumber");
 const { roleHasPermission } = require("../config/permissions");
 const { reportError } = require("./errorLog");
 const { chatRoom, recordView } = require("./chatPresence");
+const { PLACE_FIELDS } = require("./chatPlaces");
+const { isLocked, leadsTeam } = require("./conversationAssignment");
 
 // Two rooms per line. `number:<id>` carries the inbox — messages, conversation
 // changes, notes — and is only joined with conversation:read.
@@ -109,9 +111,9 @@ const initSocket = (httpServer) => {
         if (!Number.isInteger(id) || !line || !canReadInbox(socket.user)) return;
         const conversation = await prisma.conversation.findFirst({
           where: { id, whatsappNumberId: line },
-          select: { id: true, assignedAgentId: true },
+          select: { id: true, ...PLACE_FIELDS },
         });
-        if (!conversation) return;
+        if (!conversation || isLocked(conversation, socket.user)) return;
         await leaveViewedChat(socket);
         socket.join(chatRoom(id));
         socket.data.viewingConversationId = id;
@@ -132,6 +134,8 @@ const initSocket = (httpServer) => {
     if (socket.user?.id) {
       prisma.user
         .updateMany({ where: { id: socket.user.id, status: "OFFLINE", isActive: true }, data: { status: "ONLINE" } })
+        // Someone more is here: a patient in Waiting can go to them.
+        .then((r) => r.count && require("./autoAssign").shareWaiting())
         .catch(() => {});
     }
 
@@ -281,14 +285,15 @@ const emitGlobal = (event, payload) => {
 // whichever line they're currently viewing — and nobody else. For moments that
 // need a person (a flow handing a customer over), where emitToNumber would
 // miss an agent looking at another line, and emitGlobal would tell everyone.
-const emitToNumberStaff = async (numberId, event, payload) => {
+// leadsOnly: supervisors and admins, for a patient nobody could be given.
+const emitToNumberStaff = async (numberId, event, payload, { leadsOnly = false } = {}) => {
   if (!io) return;
   try {
     const number = await numbers.getById(numberId);
     if (!number) return;
     for (const socket of io.sockets.sockets.values()) {
       const user = socket.user;
-      if (user && roleHasPermission(user.role, "conversation:write") && mayUseNumber(user, number)) {
+      if (user && roleHasPermission(user.role, "conversation:write") && mayUseNumber(user, number) && (!leadsOnly || leadsTeam(user))) {
         socket.emit(event, { ...payload, whatsappNumberId: numberId });
       }
     }

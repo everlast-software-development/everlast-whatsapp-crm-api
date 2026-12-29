@@ -5,6 +5,9 @@ const { sendWhatsAppMessage } = require("../../utils/whatsappClient");
 const { fetchAndStoreMedia } = require("../../utils/whatsappMedia");
 const { emitToNumber } = require("../../utils/socket");
 const { saveOutgoing, undoTake } = require("../../utils/sendGate");
+const { nextFor } = require("../../utils/autoAssign");
+const { leadsTeam, assertMayOpen } = require("../../utils/conversationAssignment");
+const { PLACE_FIELDS, openableBy } = require("../../utils/chatPlaces");
 const { staffReplyData } = require("../../utils/followUp");
 const { windowState, windowClosedError } = require("../../utils/messagingWindow");
 const numbers = require("../../utils/whatsappNumbers");
@@ -163,6 +166,7 @@ const sendMessage = async (req, res, next) => {
 
     emitToNumber(conversation.whatsappNumberId, "message.created", { message, conversationId: parseInt(conversationId) });
     emitToNumber(conversation.whatsappNumberId, "conversation.updated", { conversationId: parseInt(conversationId) });
+    if (message.status === "SENT") nextFor(req.user);
 
     res.status(201).json({ success: true, data: message });
   } catch (err) {
@@ -189,7 +193,8 @@ const searchMessages = async (req, res, next) => {
     // conversation, which keeps the largest table in the schema normalized.
     const where = {
       content: { contains: q, mode: "insensitive" },
-      conversation: { whatsappNumberId: req.numberId },
+      // An agent can't read the chats in Waiting, here either.
+      conversation: { whatsappNumberId: req.numberId, ...(leadsTeam(req.user) ? {} : openableBy(req.user.id)) },
     };
     if (conversationId) where.conversationId = parseInt(conversationId);
 
@@ -217,7 +222,7 @@ const getMessageMedia = async (req, res, next) => {
   try {
     const message = await prisma.message.findUnique({
       where: { id: parseInt(req.params.id) },
-      include: { conversation: { select: { whatsappNumberId: true } } },
+      include: { conversation: { select: { whatsappNumberId: true, ...PLACE_FIELDS } } },
     });
 
     // Without this check, anyone could fetch another number's media by guessing
@@ -225,6 +230,7 @@ const getMessageMedia = async (req, res, next) => {
     if (!message || message.conversation.whatsappNumberId !== req.numberId) {
       return next(new AppError("Message not found", 404));
     }
+    assertMayOpen(message.conversation, req.user);
     if (!message.mediaId && !message.mediaUrl) return next(new AppError("This message has no media", 404));
 
     // Already stored — redirect straight to the permanent storage URL.

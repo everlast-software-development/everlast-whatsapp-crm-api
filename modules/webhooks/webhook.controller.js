@@ -15,6 +15,7 @@ const { attributeReply } = require("../../utils/campaignAttribution");
 const flowEngine = require("../../utils/flowEngine");
 const storeEvents = require("../../utils/storeEvents");
 const aiAssistant = require("../../utils/aiAssistant");
+const { autoAssign } = require("../../utils/autoAssign");
 const { patientWroteData } = require("../../utils/followUp");
 
 // An unrecognized phone_number_id is almost always a misrouted subscription, and
@@ -848,7 +849,7 @@ const processChangePayload = async (body) => {
         ...(reopening
           ? {
               status: "OPEN", awaitingReplySince: now, handedOffAt: null, browsingAt: null,
-              assignedAgentId: null, assignedAt: null,
+              assignedAgentId: null, assignedAt: null, assignedAuto: false,
               reopenedAt: conversation.lastCustomerMessageAt ? now : null,
             }
           : {}),
@@ -920,15 +921,17 @@ const processChangePayload = async (body) => {
     });
     // Nobody owns the chat: once the flow has had its say (it may be talking
     // to the patient, or hand them over itself), the store's AI answers it
-    // when it's switched on (utils/aiAssistant.js). Otherwise it is in Waiting,
-    // and the first agent to write in it has it. A STOP needs no one.
+    // when it's switched on (utils/aiAssistant.js). Whoever is still waiting for
+    // an answer after that goes to an online agent (utils/autoAssign.js) — also
+    // when a flow took the message but had nothing to say to it, like something
+    // typed where it expected a tap. A STOP needs no one.
     if (!conversation.assignedAgentId && !stopping) {
       flowDone.then(async ({ consumed } = {}) => {
         // A message the flow took (a tap on its button, an answer to its
         // question) is the flow's — even when that tap ended the flow, so the
         // AI never answers it a second time.
-        if (consumed) return;
-        await aiAssistant.handleInbound({ numberId: number.id, conversation, customer, message, rawType, content, name, optIntent });
+        const aiTook = !consumed && (await aiAssistant.handleInbound({ numberId: number.id, conversation, customer, message, rawType, content, name, optIntent }));
+        if (!aiTook) await autoAssign(conversation.id);
       });
     }
     // STOP: the AI stops in this chat, and the store's own WhatsApp switch goes off too.

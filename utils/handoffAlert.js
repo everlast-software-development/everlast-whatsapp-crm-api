@@ -1,5 +1,9 @@
 // "<Name> wants to talk to an agent", kept until someone answers.
 //
+// Told to the agent whose chat it is. With nobody there to answer — no agent
+// online, or theirs is offline — it goes to the supervisors and admins instead,
+// who can assign it: agents can't open a chat in Waiting.
+//
 // The live alert ("flow.handoff") only reaches people who are online at that
 // moment. It is saved on the chat too, so whoever logs in later still gets it
 // (GET /api/conversations/handoff-alerts, read by the frontend's
@@ -9,6 +13,9 @@
 
 const prisma = require("../config/prisma");
 const { logError } = require("./errorLog");
+const { emitToUser, emitToNumberStaff } = require("./socket");
+const { NOBODY_THERE } = require("./chatPlaces");
+const { leadsTeam } = require("./conversationAssignment");
 
 const KEEP_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_ALERTS = 100;
@@ -31,15 +38,24 @@ async function saveHandoffAlert(conversationId, { flowName = null, interest = nu
   return at.toISOString();
 }
 
-// Patients on these lines who asked for a person and are still waiting, newest
-// first. Same shape as the "flow.handoff" event.
-async function openHandoffAlerts(numberIds) {
+// The live alert. `alert`: { conversationId, customerName, customerPhone,
+// flowName, interest, at }; `agent`: who has the chat, if anyone.
+async function announceHandoff(numberId, alert, agent = null) {
+  const payload = { ...alert, agentId: agent?.id ?? null, agentUsername: agent?.username ?? null };
+  if (agent) emitToUser(agent.id, "flow.handoff", { ...payload, whatsappNumberId: numberId });
+  if (!agent || agent.status === "OFFLINE") await emitToNumberStaff(numberId, "flow.handoff", payload, { leadsOnly: true });
+}
+
+// Patients on these lines who asked for a person and are still waiting for
+// `user` to do something about it, newest first. Same shape as "flow.handoff".
+async function openHandoffAlerts(numberIds, user) {
   const rows = await prisma.conversation.findMany({
     where: {
       whatsappNumberId: { in: numberIds },
       status: { not: "RESOLVED" },
       awaitingReplySince: { not: null },
       AND: [
+        leadsTeam(user) ? { OR: [{ assignedAgentId: Number(user.id) }, NOBODY_THERE] } : { assignedAgentId: Number(user.id) },
         { handoffAlertAt: { gte: new Date(Date.now() - KEEP_MS) } },
         { handoffAlertAt: { gte: prisma.conversation.fields.awaitingReplySince } },
       ],
@@ -65,4 +81,4 @@ async function openHandoffAlerts(numberIds) {
   }));
 }
 
-module.exports = { saveHandoffAlert, openHandoffAlerts };
+module.exports = { saveHandoffAlert, announceHandoff, openHandoffAlerts };

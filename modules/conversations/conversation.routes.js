@@ -2,6 +2,7 @@ const express = require("express");
 const protect = require("../../middleware/auth");
 const requirePermission = require("../../middleware/permissions");
 const { resolveNumber } = require("../../middleware/whatsappNumber");
+const openChat = require("../../middleware/openChat");
 const {
   getAllConversations,
   getConversation,
@@ -26,6 +27,8 @@ const { setOutcome, listNotes, addNote, deleteNote } = require("./outcome.contro
 const router = express.Router();
 
 router.use(protect, resolveNumber());
+// A chat in Waiting can't be opened by an agent it isn't theirs.
+router.param("id", openChat);
 
 router.get("/", requirePermission("conversation:read"), getAllConversations);
 router.get("/counts", requirePermission("conversation:read"), getConversationCounts);

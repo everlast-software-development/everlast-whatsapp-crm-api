@@ -36,6 +36,8 @@ connectDB().then(async () => {
     startWebhookRecovery();
     startNumberQualityWatch();
     startFollowUpReminders();
+    // Patients still in Waiting go to agents as they come online.
+    require("./utils/autoAssign").startAssigning();
     // The daily appointment reminder (Automated messages; off until switched on).
     require("./utils/appointmentReminder").startReminderJob();
     // The road to Dok32 on Railway (Cloudflare service token; no-op elsewhere).
