@@ -307,6 +307,23 @@ async function supervision({ aya, omar, lead, admin }) {
   const chat = (await call(sup.getConversations, { ...req(lead), query: { ...q.query, filter: "all" } })).data[0];
   check("a chat opens in Supervision", Boolean((await call(sup.getConversationTimeline, { ...req(lead), params: { id: String(chat.id) } })).data?.id));
 
+  // Every tab shows its number before it is opened, and it is the number of
+  // rows the tab then lists.
+  const TABS = ["waiting", "with_agents", "browsing", "follow_up", "resolved", "all"];
+  const phone = chat.customer.phone;
+  for (const [name, extra] of [["everyone", {}], ["one agent", { agentId: String(aya.id) }], ["no agent", { agentId: "unassigned" }], ["a period", { days: "1" }], ["a search", { search: phone }]]) {
+    const query = { ...q.query, ...extra };
+    const counts = (await call(sup.getCounts, { ...req(lead), query })).data;
+    const listed = {};
+    for (const filter of TABS) {
+      let total;
+      const out = { status() { return out; }, json(b) { total = b.pagination.total; return out; } };
+      await sup.getConversations({ ...req(lead), query: { ...query, filter } }, out, (err) => { throw err; });
+      listed[filter] = total;
+    }
+    check(`tab numbers match their lists (${name})`, listed.all > 0 && TABS.every((t) => counts?.[t] === listed[t]), JSON.stringify([counts, listed]));
+  }
+
   const can = (role, p) => roleHasPermission(role, p);
   check("supervisors: no campaigns, flows or number health", !["campaign:read", "flow:results", "number:health"].some((p) => can("SUPERVISOR", p)));
   check("marketing and directors keep number health", can("MARKETING", "number:health") && can("DIRECTOR", "number:health"));

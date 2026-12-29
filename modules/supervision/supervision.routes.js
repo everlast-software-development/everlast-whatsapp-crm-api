@@ -1,7 +1,7 @@
 const express = require("express");
 const protect = require("../../middleware/auth");
 const requirePermission = require("../../middleware/permissions");
-const { getOverview, getConversations, getFilterOptions, getConversationTimeline, getOlderMessages, getSeenBy, getActivity } = require("./supervision.controller");
+const { getOverview, getConversations, getCounts, getFilterOptions, getConversationTimeline, getOlderMessages, getSeenBy, getActivity } = require("./supervision.controller");
 
 const router = express.Router();
 
@@ -11,6 +11,7 @@ router.use(protect, requirePermission("team:supervise"));
 
 router.get("/overview", getOverview);
 router.get("/conversations", getConversations);
+router.get("/counts", getCounts);
 router.get("/filter-options", getFilterOptions);
 router.get("/conversations/:id", getConversationTimeline);
 router.get("/conversations/:id/messages", getOlderMessages);

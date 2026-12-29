@@ -277,6 +277,21 @@ async function droppedHalfwayIds(now) {
   return runs.filter((r) => flowState(r, now.getTime()).droppedHalfway).map((r) => r.conversationId);
 }
 
+// What narrows every tab alike: the line, the agent, the period and the search.
+function scopeFilter(req) {
+  const where = { ...numberFilter(req) };
+  if (req.query.agentId === "unassigned") where.assignedAgentId = null;
+  else if (Number.isInteger(parseInt(req.query.agentId))) where.assignedAgentId = parseInt(req.query.agentId);
+  // ?days= : only chats with a message in the last N days (any tab).
+  const days = parseInt(req.query.days);
+  if (Number.isInteger(days) && days > 0) where.lastMessageAt = { gte: new Date(Date.now() - days * 24 * 60 * 60 * 1000) };
+  const search = String(req.query.search || "").trim();
+  if (search) {
+    where.customer = { OR: [{ name: { contains: search, mode: "insensitive" } }, { phone: { contains: search.replace(/^\+/, "") } }] };
+  }
+  return where;
+}
+
 const getConversations = async (req, res, next) => {
   try {
     const place = PLACES[req.query.filter] || PLACES.waiting;
@@ -284,19 +299,10 @@ const getConversations = async (req, res, next) => {
     const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 50));
     const now = new Date();
 
-    const line = numberFilter(req);
-    const where = { ...line, AND: [await place.where(line.whatsappNumberId)] };
+    const scope = scopeFilter(req);
+    const where = { ...scope, AND: [await place.where(scope.whatsappNumberId)] };
     if (place.filters) where.AND.push(...places.filterConditions(req.query));
     if (place === PLACES.browsing && req.query.halfway === "1") where.id = { in: await droppedHalfwayIds(now) };
-    if (req.query.agentId === "unassigned") where.assignedAgentId = null;
-    else if (Number.isInteger(parseInt(req.query.agentId))) where.assignedAgentId = parseInt(req.query.agentId);
-    // ?days= : only chats with a message in the last N days (any filter).
-    const days = parseInt(req.query.days);
-    if (Number.isInteger(days) && days > 0) where.lastMessageAt = { gte: new Date(Date.now() - days * 24 * 60 * 60 * 1000) };
-    const search = String(req.query.search || "").trim();
-    if (search) {
-      where.customer = { OR: [{ name: { contains: search, mode: "insensitive" } }, { phone: { contains: search.replace(/^\+/, "") } }] };
-    }
     const { orderBy } = place;
 
     const matching = await prisma.conversation.findMany({ where, orderBy, select: { id: true, customerId: true }, take: 5000 });
@@ -389,6 +395,25 @@ const getConversations = async (req, res, next) => {
       slaMinutes: SLA_MINUTES,
       pagination: { total, page, limit, totalPages: Math.ceil(total / limit) },
     });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// ─── GET /api/supervision/counts?numberId=&agentId=&days=&search= ──────────
+// How many patients each tab would list, all tabs at once, so every number
+// shows before its tab is opened. Same places and same narrowing as the list
+// above (without the filters inside Waiting and Browsing).
+const getCounts = async (req, res, next) => {
+  try {
+    const scope = scopeFilter(req);
+    const tabs = await Promise.all(
+      Object.entries(PLACES).map(async ([name, place]) => {
+        const where = { ...scope, AND: [await place.where(scope.whatsappNumberId)] };
+        return [name, await prisma.customer.count({ where: { conversations: { some: where } } })];
+      }),
+    );
+    res.status(200).json({ success: true, data: Object.fromEntries(tabs) });
   } catch (err) {
     next(err);
   }
@@ -669,4 +694,4 @@ const getSeenBy = async (req, res, next) => {
   }
 };
 
-module.exports = { getOverview, getConversations, getFilterOptions, getConversationTimeline, getOlderMessages, getSeenBy, getActivity, SLA_MINUTES, startOfLocalDay, responseTimes, messageText, _flowState: flowState };
+module.exports = { getOverview, getConversations, getCounts, getFilterOptions, getConversationTimeline, getOlderMessages, getSeenBy, getActivity, SLA_MINUTES, startOfLocalDay, responseTimes, messageText, _flowState: flowState };
