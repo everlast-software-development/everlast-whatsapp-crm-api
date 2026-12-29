@@ -1,5 +1,5 @@
 // The appointment reminders: 48 hours (h48) and 24 hours (h24) before each
-// appointment in Dok32, for those still Unconfirmed or No answer, one per
+// appointment in Dok32, only for those marked "Confirmed - D", one per
 // phone per day (utils/clinicAppointments.js decides who). Each reminder has
 // its own switch, Utility template and blanks. The patient's Confirm /
 // Reschedule tap comes back through the webhook (handleTap).
@@ -16,7 +16,8 @@
 //     skips it; a send cut off half-way is never retried;
 //   - "test" mode only sends to appointments whose phone is a staff test phone;
 //   - patients who opted out on the line are skipped;
-//   - nothing is written to Dok32.
+//   - sending never writes to Dok32. A Confirm tap may (utils/dok32.js
+//     confirmByPatient), but leaves an appointment that is already confirmed.
 // Settings: AppSetting "appointmentReminder" (Automated messages page).
 
 const prisma = require("../config/prisma");
@@ -251,7 +252,11 @@ async function tick(now = new Date()) {
   return results;
 }
 function startReminderJob() {
-  setInterval(() => tick().catch(() => {}), TICK_MS).unref?.();
+  setInterval(() => {
+    tick().catch(() => {});
+    // Whoever stopped halfway through choosing a new time goes to an agent.
+    require("./reschedule").closeIdle().catch((err) => console.error("[Reschedule] idle check failed:", err.message));
+  }, TICK_MS).unref?.();
 }
 
 // ── The patient's tap ──
@@ -265,13 +270,42 @@ async function handleTap({ number, conversation, customer, buttonPayload }) {
   const reminder = await prisma.appointmentReminder.findUnique({ where: { id: Number(m[1]) } });
   if (!reminder || reminder.customerId !== customer.id) return false;
   const action = m[2] === "confirm" ? "CONFIRMED" : "RESCHEDULE";
-  if (reminder.response === action) return true; // a second tap on the same button: already answered
-  await prisma.appointmentReminder.update({ where: { id: reminder.id }, data: { response: action, respondedAt: new Date() } });
+  const reschedule = require("./reschedule");
+  const again = reminder.response === action;
+  // A second tap on the same button: already answered (still choosing a new time: asked again).
+  if (again && !(action === "RESCHEDULE" && reminder.details?.reschedule?.open)) return true;
+  await prisma.appointmentReminder.update({ where: { id: reminder.id }, data: { response: action, respondedAt: new Date(), conversationId: conversation.id } });
 
-  // The automatic reply goes out but isn't added to the chat either; whether
-  // it went is kept on the reminder.
-  const cfg = conf();
-  const text = action === "CONFIRMED" ? cfg.confirmReply : cfg.rescheduleReply;
+  if (action === "CONFIRMED") {
+    await reschedule.stop(reminder);
+    const d = await sendReply({ number, conversation, customer, reminder }, conf().confirmReply);
+    await botReplied(conversation.id); // answered: nobody needs to reply
+    // Nothing for an agent to do: the tap doesn't count as unread work.
+    await prisma.conversation.update({ where: { id: conversation.id }, data: { unreadCount: 0 } }).catch(() => {});
+    // Already "Confirmed - D" stays so in Dok32; one staff set back to
+    // Unconfirmed since becomes "Confirmed - W" (utils/dok32.js confirmByPatient).
+    let dok32Result;
+    try {
+      dok32Result = await require("./dok32").confirmByPatient(reminder.appointmentId, reminder.appointmentAt);
+    } catch (err) {
+      dok32Result = { changed: false, reason: `couldn't reach Dok32: ${err.message}` };
+      logError({ source: "reminder", message: `A patient confirmed on WhatsApp, but Dok32 couldn't be updated (appointment ${reminder.appointmentId}): ${err.message}`, error: err });
+    }
+    await prisma.appointmentReminder
+      .update({ where: { id: reminder.id }, data: { details: { ...d, dok32: { ...dok32Result, at: new Date().toISOString() } } } })
+      .catch(() => {});
+  } else if (!(await reschedule.start({ number, conversation, customer }, reminder))) {
+    // The patient can't choose a new time themselves: an agent finds one.
+    await passToAgent({ number, conversation, customer, reminder });
+  }
+  emitToNumber(number.id, "conversation.updated", { conversationId: conversation.id });
+  if (!again) logAudit({ action: "appointment_reminder.answered", actor: null, targetType: "conversation", targetId: conversation.id, details: { reminderId: reminder.id, appointmentId: reminder.appointmentId, kind: reminder.kind, response: action } });
+  return true;
+}
+
+// The automatic reply to a tap goes out but isn't added to the chat; whether it
+// went is kept on the reminder. Returns the reminder's details with it.
+async function sendReply({ number, conversation, customer, reminder }, text) {
   let reply;
   try {
     const credentials = await numbers.getCredentials(number.id);
@@ -282,45 +316,31 @@ async function handleTap({ number, conversation, customer, buttonPayload }) {
     reply = { sent: false, error: String(meta?.message || err.message).slice(0, 300) };
     console.error("[Reminder] reply failed:", reply.error);
   }
-  await prisma.appointmentReminder
-    .update({ where: { id: reminder.id }, data: { conversationId: conversation.id, details: { ...(reminder.details || {}), reply } } })
-    .catch(() => {});
   reminder.details = { ...(reminder.details || {}), reply };
+  await prisma.appointmentReminder.update({ where: { id: reminder.id }, data: { details: reminder.details } }).catch(() => {});
+  return reminder.details;
+}
 
+/**
+ * A person must find the new time: a note, and an online agent (the chat's
+ * owner, when it has one). `reason`: why the patient couldn't do it themselves
+ * (utils/reschedule.js). `reply: false` sends the patient nothing.
+ */
+async function passToAgent({ number, conversation, customer, reminder, reason = null, reply = true }) {
+  if (reply) await sendReply({ number, conversation, customer, reminder }, conf().rescheduleReply);
   const d = reminder.details || {};
   const what = [d.treatment, d.date && `on ${d.date}`, d.time && `at ${d.time}`].filter(Boolean).join(" ");
-  if (action === "CONFIRMED") {
-    await botReplied(conversation.id); // answered: nobody needs to reply
-    // Nothing for an agent to do: the tap doesn't count as unread work.
-    await prisma.conversation.update({ where: { id: conversation.id }, data: { unreadCount: 0 } }).catch(() => {});
-    // Dok32 shows it too: status "Confirmed - W" (utils/dok32.js confirmByPatient).
-    let dok32Result;
-    try {
-      dok32Result = await require("./dok32").confirmByPatient(reminder.appointmentId, reminder.appointmentAt);
-    } catch (err) {
-      dok32Result = { changed: false, reason: `couldn't reach Dok32: ${err.message}` };
-      logError({ source: "reminder", message: `A patient confirmed on WhatsApp, but Dok32 couldn't be updated (appointment ${reminder.appointmentId}): ${err.message}`, error: err });
-    }
-    await prisma.appointmentReminder
-      .update({ where: { id: reminder.id }, data: { details: { ...(reminder.details || {}), dok32: { ...dok32Result, at: new Date().toISOString() } } } })
-      .catch(() => {});
-  } else {
-    // A person must find a new time: a note, and an online agent (the chat's
-    // owner, when it has one).
-    await handedToTeam(conversation.id);
-    const note = `Asked to reschedule ${what || "their appointment"} (appointment reminder).`;
-    const at = await saveHandoffAlert(conversation.id, { flowName: "Appointment reminder", interest: note });
-    await prisma.conversationNote.create({ data: { conversationId: conversation.id, authorId: null, body: note } }).catch(() => {});
-    await require("./autoAssign").autoAssign(conversation.id, { reason: "Reschedule request", notify: false });
-    const owned = await prisma.conversation.findUnique({ where: { id: conversation.id }, select: { assignedAgent: { select: { id: true, username: true, status: true } } } });
-    await announceHandoff(number.id, {
-      conversationId: conversation.id, customerName: customer.name || null, customerPhone: customer.phone,
-      flowName: "Appointment reminder", interest: note, at,
-    }, owned?.assignedAgent);
-  }
+  await handedToTeam(conversation.id);
+  const note = `Asked to reschedule ${what || "their appointment"} (appointment reminder).${reason ? ` To do by hand: ${reason}.` : ""}`;
+  const at = await saveHandoffAlert(conversation.id, { flowName: "Appointment reminder", interest: note });
+  await prisma.conversationNote.create({ data: { conversationId: conversation.id, authorId: null, body: note } }).catch(() => {});
+  await require("./autoAssign").autoAssign(conversation.id, { reason: "Reschedule request", notify: false });
+  const owned = await prisma.conversation.findUnique({ where: { id: conversation.id }, select: { assignedAgent: { select: { id: true, username: true, status: true } } } });
+  await announceHandoff(number.id, {
+    conversationId: conversation.id, customerName: customer.name || null, customerPhone: customer.phone,
+    flowName: "Appointment reminder", interest: note, at,
+  }, owned?.assignedAgent);
   emitToNumber(number.id, "conversation.updated", { conversationId: conversation.id });
-  logAudit({ action: "appointment_reminder.answered", actor: null, targetType: "conversation", targetId: conversation.id, details: { reminderId: reminder.id, appointmentId: reminder.appointmentId, kind: reminder.kind, response: action } });
-  return true;
 }
 
 // ── Delivery reports ──
@@ -345,4 +365,4 @@ async function recordDelivery(whatsappMessageId, mapped, errors) {
   return true;
 }
 
-module.exports = { KINDS, run, plan, recordDelivery, tick, dueAt, startReminderJob, handleTap, loadSetup, numberedBlanks, fillBody, isUtility, tomorrowInClinic, conf };
+module.exports = { KINDS, run, plan, recordDelivery, tick, dueAt, startReminderJob, handleTap, passToAgent, loadSetup, numberedBlanks, fillBody, isUtility, tomorrowInClinic, conf };

@@ -856,5 +856,5 @@ async function matchCampaignStart(campaignId, inbound) {
 }
 
 module.exports = {
-  handleInbound, handOffOnAgentReply, expireStaleRuns, parseAnswer, interpolate,
+  handleInbound, handOffOnAgentReply, expireStaleRuns, parseAnswer, interpolate, sendBot,
 };

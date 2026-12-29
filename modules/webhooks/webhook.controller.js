@@ -906,6 +906,12 @@ const processChangePayload = async (body) => {
         .handleTap({ number, conversation, customer, buttonPayload })
         .catch((err) => { console.error("Webhook: reminder tap failed:", err.message); return false; });
     }
+    // Choosing a new time after Reschedule: their taps and typed answers.
+    if (!reminderTook) {
+      reminderTook = await require("../../utils/reschedule")
+        .handleInbound({ number, conversation, customer, replyId: replyId || buttonPayload, content, rawType, optIntent })
+        .catch((err) => { console.error("Webhook: reschedule answer failed:", err.message); return false; });
+    }
 
     // Campaign automation. After the message is saved and shown, so a flow
     // problem can never lose or delay the customer's message; handleInbound

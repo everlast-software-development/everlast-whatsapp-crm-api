@@ -26,6 +26,8 @@ const VIEWS = {
   // Needs a person and nobody is there for them. Longest wait first. Agents see
   // these rows but can't open them (asRow, below).
   waiting: places.waiting,
+  // The same, too late to write to freely: only a template can be sent.
+  after_24h: places.after24h,
   // Chats I own: those the patient is waiting in first, then the quiet ones. A
   // quiet chat with a date set is in Follow-ups instead.
   mine: (req) => ({
@@ -49,11 +51,13 @@ const NEWEST = { lastMessageAt: { sort: "desc", nulls: "last" } };
 const LONGEST_WAIT = { awaitingReplySince: { sort: "asc", nulls: "last" } };
 const ORDER = {
   waiting: [LONGEST_WAIT, { id: "asc" }],
+  // Whoever just passed the 24 hours first.
+  after_24h: [{ lastCustomerMessageAt: { sort: "desc", nulls: "last" } }, { id: "desc" }],
   mine: [LONGEST_WAIT, NEWEST],
   browsing: [{ browsingAt: { sort: "desc", nulls: "last" } }, { id: "desc" }],
   follow_ups: { followUpAt: { sort: "asc", nulls: "last" } },
 };
-const VIEW_FILTERS = ["waiting", "browsing"];
+const VIEW_FILTERS = ["waiting", "after_24h", "browsing"];
 // What a row in the inbox shows besides the chat's own columns.
 const ROW = {
   customer: { select: { name: true, phone: true } },
@@ -146,9 +150,10 @@ const getConversationCounts = async (req, res, next) => {
   try {
     const count = async (view, extra = {}) =>
       prisma.conversation.count({ where: { whatsappNumberId: req.numberId, hiddenUntilReply: false, AND: [await VIEWS[view](req), extra] } });
-    const [all, waiting, mine, needsReply, browsing, followUps, followUpsDue] = await Promise.all([
+    const [all, waiting, after24h, mine, needsReply, browsing, followUps, followUpsDue] = await Promise.all([
       count("all"),
       count("waiting"),
+      count("after_24h"),
       count("mine"),
       count("mine", { awaitingReplySince: { not: null } }),
       count("browsing"),
@@ -158,14 +163,14 @@ const getConversationCounts = async (req, res, next) => {
     ]);
     res.status(200).json({
       success: true,
-      data: { all, waiting, mine, mine_needs_reply: needsReply, browsing, follow_ups: followUps, follow_ups_due: followUpsDue },
+      data: { all, waiting, after_24h: after24h, mine, mine_needs_reply: needsReply, browsing, follow_ups: followUps, follow_ups_due: followUpsDue },
     });
   } catch (err) {
     next(err);
   }
 };
 
-// ─── GET /api/conversations/filter-options?view=waiting|browsing ────────────
+// ─── GET /api/conversations/filter-options?view=waiting|after_24h|browsing ──
 // The campaigns and interests the chats on that tab have, for its filters.
 const getFilterOptions = async (req, res, next) => {
   try {

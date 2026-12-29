@@ -217,21 +217,21 @@ async function supervisionViews(convId) {
   const halfway = await call(sup.getConversations, q({ filter: "browsing", halfway: "1" }));
   check("'dropped halfway' shows the expired flow", halfway.body.data.some((r) => r.id === dropConv.id && r.flow?.droppedHalfway));
   check("…but not the one that finished", !halfway.body.data.some((r) => r.id === doneConv.id));
-  // A patient who wrote two days ago and was never answered has "gone cold".
+  // A patient who wrote two days ago and was never answered is in After 24h.
   const cold = await patientWrites(phone(), "hello? (2 days ago)");
-  await prisma.conversation.update({ where: { id: cold.id }, data: { awaitingReplySince: new Date(Date.now() - 48 * 60 * MIN), lastMessageAt: new Date(Date.now() - 48 * 60 * MIN) } });
+  await prisma.conversation.update({ where: { id: cold.id }, data: { awaitingReplySince: new Date(Date.now() - 48 * 60 * MIN), lastMessageAt: new Date(Date.now() - 48 * 60 * MIN), lastCustomerMessageAt: new Date(Date.now() - 48 * 60 * MIN) } });
   const w2 = await call(sup.getConversations, q({ filter: "waiting" }));
-  const c2 = await call(sup.getConversations, q({ filter: "waiting", wait: "gt1d" }));
-  check("a wait older than a day is in 'waiting'…", w2.body.data.some((r) => r.id === cold.id));
-  check("…and its 'over a day' filter shows only those", c2.body.data.some((r) => r.id === cold.id) && !c2.body.data.some((r) => r.id === short.id));
+  const c2 = await call(sup.getConversations, q({ filter: "after_24h" }));
+  check("a patient past the 24 hours isn't in 'waiting'…", !w2.body.data.some((r) => r.id === cold.id) && w2.body.data.some((r) => r.id === short.id));
+  check("…but in 'after_24h', without those who can still be answered", c2.body.data.some((r) => r.id === cold.id) && !c2.body.data.some((r) => r.id === short.id));
   const ov2 = await call(sup.getOverview, q({}));
-  // The Waiting count is exactly the Waiting tab (patients), the cold one included.
-  check("…and counted as waiting, and as gone cold", ov2.body.data.kpis.goneCold >= 1 && ov2.body.data.kpis.waiting === w2.body.pagination.total, JSON.stringify(ov2.body.data.kpis) + ` / tab ${w2.body.pagination.total}`);
+  // Each count is exactly its tab (patients).
+  check("…and each tab has its own number", ov2.body.data.kpis.after24h >= 1 && ov2.body.data.kpis.after24h === c2.body.pagination.total && ov2.body.data.kpis.waiting === w2.body.pagination.total, JSON.stringify(ov2.body.data.kpis) + ` / tabs ${w2.body.pagination.total} ${c2.body.pagination.total}`);
 
   // The same patient on a second line: one row, the other chat attached.
   const second = await prisma.whatsAppNumber.create({ data: { label: "Supervision check B", phoneNumberId: PNID + "_b", wabaId: "waba_sv", tokenEnvKey: "WHATSAPP_TOKEN_SUPERVISIONCHECK" } });
   made.numbers.push(second.id);
-  const twin = await prisma.conversation.create({ data: { customerId: long.customerId, whatsappNumberId: second.id, lastMessage: "also here", lastMessageAt: new Date(Date.now() - 60 * MIN), lastSenderType: "CUSTOMER", awaitingReplySince: new Date(Date.now() - 60 * MIN) } });
+  const twin = await prisma.conversation.create({ data: { customerId: long.customerId, whatsappNumberId: second.id, lastMessage: "also here", lastMessageAt: new Date(Date.now() - 60 * MIN), lastSenderType: "CUSTOMER", lastCustomerMessageAt: new Date(Date.now() - 60 * MIN), awaitingReplySince: new Date(Date.now() - 60 * MIN) } });
   const all = await call(sup.getConversations, req(supervisor, { query: { filter: "waiting" } }));
   const rowsFor = all.body.data.filter((r) => r.customer.id === long.customerId);
   check("a patient on two lines is ONE row", rowsFor.length === 1, `${rowsFor.length} rows`);

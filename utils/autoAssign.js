@@ -20,8 +20,8 @@
 //     a supervisor gave it to them on purpose while they were away.
 //
 // Nobody online → the patient stays in Waiting, which agents can see but not
-// open (utils/chatPlaces.js). So does anyone past WhatsApp's 24-hour window,
-// who can only be sent a template: a supervisor assigns or resolves those.
+// open (utils/chatPlaces.js). Anyone past WhatsApp's 24-hour window can only be
+// sent a template: they are in After 24h, for a supervisor to assign or resolve.
 //
 // Picks run one at a time (a single backend instance, like the rest of the
 // app's in-memory state), so two chats arriving together don't both go to the

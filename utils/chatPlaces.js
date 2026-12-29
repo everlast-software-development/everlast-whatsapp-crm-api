@@ -1,11 +1,13 @@
-// Where a chat belongs, for the call center: Waiting, With agents (My chats),
-// Browsing, Follow-ups or Resolved. The inbox, its counts, the sidebar badge
+// Where a chat belongs, for the call center: Waiting, After 24h, With agents (My
+// chats), Browsing, Follow-ups or Resolved. The inbox, its counts, the sidebar badge
 // and the Supervision page all read these, so they always show the same chats
 // under the same name.
 //
 //   waiting      the patient needs a person, and no one is there for them: the
 //                chat has no owner, or its owner is offline. Agents see who is
 //                there but can't open them (utils/conversationAssignment.js)
+//   after_24h    the same, but they last wrote over 24 hours ago: WhatsApp only
+//                lets us send a template, so no one is given them automatically
 //   with_agents  an agent owns it (that agent's "My chats")
 //   browsing     nobody owns it and nobody is waited for: they only tapped our
 //                buttons and the flow answered
@@ -29,12 +31,14 @@ const NOT_RESOLVED = { status: { not: "RESOLVED" } };
 const OWNER_AWAY = { assignedAgent: { is: { OR: [{ status: "OFFLINE" }, { isActive: false }] } } };
 const NOBODY_THERE = { OR: [{ assignedAgentId: null }, OWNER_AWAY] };
 
-const waiting = () => ({ AND: [NOT_RESOLVED, { awaitingReplySince: { not: null } }, NOBODY_THERE] });
-// The same, for one chat already read. Needs PLACE_FIELDS.
+const NEEDS_A_PERSON = [NOT_RESOLVED, { awaitingReplySince: { not: null } }, NOBODY_THERE];
+const waiting = () => ({ AND: [...NEEDS_A_PERSON, { lastCustomerMessageAt: { gt: new Date(Date.now() - DAY) } }] });
+const after24h = () => ({ AND: [...NEEDS_A_PERSON, { OR: [{ lastCustomerMessageAt: null }, { lastCustomerMessageAt: { lte: new Date(Date.now() - DAY) } }] }] });
+// Either of the two, for one chat already read: agents can't open it. Needs PLACE_FIELDS.
 const PLACE_FIELDS = { status: true, awaitingReplySince: true, assignedAgentId: true, assignedAgent: { select: { status: true, isActive: true } } };
 const isWaiting = ({ status, awaitingReplySince, assignedAgent }) =>
   status !== "RESOLVED" && Boolean(awaitingReplySince) && (!assignedAgent || !assignedAgent.isActive || assignedAgent.status === "OFFLINE");
-// Everything but Waiting, with this person's own chats: what an agent can open.
+// Everything but those two, with this person's own chats: what an agent can open.
 const openableBy = (userId) => ({
   OR: [{ status: "RESOLVED" }, { awaitingReplySince: null }, { assignedAgentId: Number(userId) }, { assignedAgent: { is: { isActive: true, status: { not: "OFFLINE" } } } }],
 });
@@ -60,7 +64,7 @@ async function browsing(numberId = null) {
   };
 }
 
-// ── The filters inside Waiting and Browsing ─────────────────────────────────
+// ── The filters inside Waiting, After 24h and Browsing ─────────────────────────────────
 
 const REASONS = {
   // Asked for a person: a flow's "Contact us", a reschedule request, the AI.
@@ -126,7 +130,7 @@ async function filterOptions(where) {
 
 module.exports = {
   NOT_RESOLVED, NOBODY_THERE, UNREAD,
-  waiting, withAgents, browsing, followUps, resolved,
+  waiting, after24h, withAgents, browsing, followUps, resolved,
   PLACE_FIELDS, isWaiting, openableBy,
   filterConditions, filterOptions,
 };

@@ -30,8 +30,8 @@ const STATUS_GROUP = {
   799: "cancelled", 800: "cancelled", 801: "cancelled", 1416: "cancelled", 1417: "cancelled",
   1418: "cancelled", 1419: "cancelled", 1420: "cancelled", 1421: "cancelled",
 };
-// Who the confirmation message goes to: not confirmed yet.
-const ASK_STATUSES = new Set([31, 60]);
+// Who the reminder goes to: only the ones the clinic marked "Confirmed - D".
+const REMIND_STATUSES = new Set([70]);
 
 const SELECT_FROM = `
   SELECT
@@ -160,7 +160,7 @@ async function shape(rows, { forDay }) {
     if (!forDay) whyNot = null;
     else if (!r.mobile) whyNot = "No phone number";
     else if (/public point/i.test(r.provider || "") && minutes <= 5) whyNot = "5-minute placeholder";
-    else if (!ASK_STATUSES.has(r.status_id)) whyNot = group === "cancelled" ? "Cancelled or missed" : `Already ${r.status}`;
+    else if (!REMIND_STATUSES.has(r.status_id)) whyNot = group === "cancelled" ? "Cancelled or missed" : `${r.status || "No status"}: only Confirmed - D gets it`;
     else if (messagedPhones.has(r.mobile)) whyNot = `Same phone already gets the ${messagedPhones.get(r.mobile)} one`;
     if (forDay && !whyNot) messagedPhones.set(r.mobile, timeOf(r.starttime));
 
@@ -248,4 +248,4 @@ async function searchAppointments(q) {
   return { q: text, patients: [...people.values()], truncated };
 }
 
-module.exports = { appointmentsOn, searchAppointments, todayInClinic, cleanName, providerInMessage };
+module.exports = { appointmentsOn, searchAppointments, todayInClinic, cleanName, providerInMessage, STATUS_GROUP };
