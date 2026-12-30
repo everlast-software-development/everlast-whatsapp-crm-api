@@ -13,7 +13,8 @@
 // Safety:
 //   - at most one of each reminder per appointment, ever: a row is claimed
 //     (SENDING) under a unique key before sending — a second run or server
-//     skips it; a send cut off half-way is never retried;
+//     skips it; a send cut off half-way is never retried. Only an admin's
+//     Reset (reset) lets one go again, and only by hand: the job skips it;
 //   - "test" mode only sends to appointments whose phone is a staff test phone;
 //   - patients who opted out on the line are skipped;
 //   - sending never writes to Dok32. A Confirm tap does: Confirmed - D becomes
@@ -71,6 +72,10 @@ const numberedBlanks = (text) => {
 const fillBody = (body, values) => String(body || "").replace(/\{\{\s*(\d+)\s*\}\}/g, (m, n) => values[Number(n) - 1] ?? m);
 const isUtility = (t) => (t.metaCategory ? t.metaCategory === "UTILITY" : ["UTILITY", "GENERAL"].includes(t.category));
 
+// An admin reset it (reset): it may be sent once more, by hand.
+const RESET = "RESET";
+const UNSENT = { response: null, respondedAt: null, deliveryStatus: null, whatsappMessageId: null };
+
 /** When reminder `kind` for an appointment starting at `start` is due (quiet hours moved earlier). */
 function dueAt(start, kind) {
   let due = new Date(new Date(start).getTime() - KINDS[kind].hours * 60 * 60 * 1000);
@@ -102,18 +107,20 @@ async function plan(date, kind, cfg = conf()) {
   const testPhones = new Set((getSetting("testPhones")?.phones || []).map(digitsOf));
   const ids = day.appointments.map((a) => a.id);
   const existing = ids.length
-    ? await prisma.appointmentReminder.findMany({ where: { appointmentId: { in: ids } }, select: { appointmentId: true, appointmentAt: true, kind: true, status: true, response: true } })
+    ? await prisma.appointmentReminder.findMany({ where: { appointmentId: { in: ids } }, select: { id: true, appointmentId: true, appointmentAt: true, kind: true, status: true, response: true } })
     : [];
   const key = (a) => `${a.id}|${new Date(a.startsAt).toISOString()}`;
-  const mine = new Map(existing.filter((r) => r.kind === kind).map((r) => [`${r.appointmentId}|${r.appointmentAt.toISOString()}`, r.status]));
+  const mine = new Map(existing.filter((r) => r.kind === kind).map((r) => [`${r.appointmentId}|${r.appointmentAt.toISOString()}`, r]));
   const answered = new Set(existing.filter((r) => r.response).map((r) => `${r.appointmentId}|${r.appointmentAt.toISOString()}`));
   const rows = day.appointments.map((a) => {
     let skip = a.willBeSent ? null : a.whyNot;
     if (!skip && cfg.mode === "test" && !testPhones.has(digitsOf(a.phone))) skip = "Test mode: not a staff test phone";
     if (!skip && answered.has(key(a))) skip = "Already answered an earlier reminder";
-    const already = mine.get(key(a)) || null;
+    const row = mine.get(key(a));
+    const already = row && row.status !== RESET ? row.status : null;
     if (already) skip = `Reminder already ${already.toLowerCase()}`; // the one reason a person can't override
-    return { appointment: a, values: cfg.blanks.length ? fillBlanks(cfg.blanks, a) : [], send: !skip, skip, already, dueAt: dueAt(a.startsAt, kind) };
+    else if (row) skip = "Reset: goes only when someone sends it"; // never by the job
+    return { appointment: a, values: cfg.blanks.length ? fillBlanks(cfg.blanks, a) : [], send: !skip, skip, already, reminderId: row?.id ?? null, dueAt: dueAt(a.startsAt, kind) };
   });
   return { date, kind, mode: cfg.mode, rows, toSend: rows.filter((r) => r.send).length };
 }
@@ -159,18 +166,25 @@ async function run({ date = tomorrowInClinic(), kind = "h24", trigger = "schedul
 
       // Claim it: the unique key lets exactly one run send this reminder.
       let reminder;
+      const data = {
+        customerId: customer.id, whatsappNumberId: number.id, phone,
+        status: optedOut ? "SKIPPED" : "SENDING", error: optedOut ? "Opted out on this line" : null,
+        details: { name: a.name, treatment: a.session, date: a.date, time: a.time, provider: a.provider, dok32Status: a.status, values: row.values },
+        test: !appointmentId && cfg.mode === "test",
+      };
       try {
-        reminder = await prisma.appointmentReminder.create({
-          data: {
-            appointmentId: a.id, appointmentAt, kind, customerId: customer.id, whatsappNumberId: number.id, phone,
-            status: optedOut ? "SKIPPED" : "SENDING", error: optedOut ? "Opted out on this line" : null,
-            details: { name: a.name, treatment: a.session, date: a.date, time: a.time, provider: a.provider, dok32Status: a.status, values: row.values },
-            test: !appointmentId && cfg.mode === "test",
-          },
-        });
+        reminder = await prisma.appointmentReminder.create({ data: { appointmentId: a.id, appointmentAt, kind, ...data } });
       } catch (err) {
-        if (err.code === "P2002") continue; // another run has it
-        throw err;
+        if (err.code !== "P2002") throw err;
+        // There is one already. A person may send it again after a Reset (exactly
+        // one click gets it); otherwise another run has it.
+        if (!appointmentId) continue;
+        const { count } = await prisma.appointmentReminder.updateMany({
+          where: { appointmentId: a.id, appointmentAt, kind, status: RESET },
+          data: { ...data, ...UNSENT, createdAt: new Date() },
+        });
+        if (!count) continue;
+        reminder = await prisma.appointmentReminder.findUnique({ where: { appointmentId_appointmentAt_kind: { appointmentId: a.id, appointmentAt, kind } } });
       }
       if (optedOut) { result.skipped++; continue; }
 
@@ -218,6 +232,27 @@ async function run({ date = tomorrowInClinic(), kind = "h24", trigger = "schedul
     logAudit({ action: "appointment_reminder.run", actor, targetType: "automation", targetId: 0, details: { trigger, ...result } });
   }
   return result;
+}
+
+// ── Reset: an admin lets one reminder be sent again ──
+// Sends nothing. The row stays (its buttons keep working) but no longer counts
+// as sent or answered; only a person can send it again, never the job. What it
+// was is kept in the audit log.
+const SENDING_MS = 10 * 60 * 1000; // a send still under way can't be reset
+async function reset(id, actor = null) {
+  const r = await prisma.appointmentReminder.findUnique({ where: { id } });
+  if (!r) throw new AppError("That reminder no longer exists", 404);
+  const { reschedule, dok32, reply, ...details } = r.details || {};
+  const { count } = await prisma.appointmentReminder.updateMany({
+    where: { id, OR: [{ status: { in: ["SENT", "FAILED", "SKIPPED"] } }, { status: "SENDING", updatedAt: { lt: new Date(Date.now() - SENDING_MS) } }] },
+    data: { ...UNSENT, status: RESET, error: null, details },
+  });
+  if (!count) throw new AppError(r.status === RESET ? "This reminder was already reset" : "This reminder is being sent right now. Try again in 10 minutes.", 409);
+  logAudit({
+    action: "appointment_reminder.reset", actor, targetType: "automation", targetId: id,
+    details: { appointmentId: r.appointmentId, kind: r.kind, sentAt: r.createdAt, status: r.status, deliveryStatus: r.deliveryStatus, whatsappMessageId: r.whatsappMessageId, response: r.response, dok32 },
+  });
+  return { id, status: RESET };
 }
 
 // ── The job: every 10 minutes, what's due for each switched-on reminder ──
@@ -364,4 +399,4 @@ async function recordDelivery(whatsappMessageId, mapped, errors) {
   return true;
 }
 
-module.exports = { KINDS, run, plan, recordDelivery, tick, dueAt, startReminderJob, handleTap, passToAgent, loadSetup, numberedBlanks, fillBody, isUtility, tomorrowInClinic, conf };
+module.exports = { KINDS, run, reset, plan, recordDelivery, tick, dueAt, startReminderJob, handleTap, passToAgent, loadSetup, numberedBlanks, fillBody, isUtility, tomorrowInClinic, conf };

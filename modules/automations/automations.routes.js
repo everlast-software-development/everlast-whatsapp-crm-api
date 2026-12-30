@@ -104,7 +104,7 @@ router.post("/appointment-reminder/preview", async (req, res, next) => {
         rows: p.rows.map((r) => ({
           id: r.appointment.id, name: r.appointment.name, phone: r.appointment.phone, time: r.appointment.time,
           session: r.appointment.session, status: r.appointment.status, values: r.values, send: r.send, skip: r.skip,
-          already: r.already, dueAt: r.dueAt,
+          already: r.already, reminderId: r.reminderId, dueAt: r.dueAt,
         })),
       },
     });
@@ -114,7 +114,7 @@ router.post("/appointment-reminder/preview", async (req, res, next) => {
 });
 
 // POST /api/automations/appointment-reminder/run { date, kind, appointmentId } —
-// send one chosen appointment's reminder now, to test (never twice).
+// send one chosen appointment's reminder now, to test (never twice, unless reset).
 router.post("/appointment-reminder/run", async (req, res, next) => {
   try {
     const appointmentId = req.body?.appointmentId ? String(req.body.appointmentId) : null;
@@ -129,6 +129,18 @@ router.post("/appointment-reminder/run", async (req, res, next) => {
     res.status(200).json({ success: true, data: result });
   } catch (err) {
     next(dok32Error(err));
+  }
+});
+
+// POST /api/automations/appointment-reminder/:id/reset — let this reminder be
+// sent once more, by hand. Sends nothing.
+router.post("/appointment-reminder/:id/reset", async (req, res, next) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id < 1) return next(new AppError("Choose the reminder to reset", 400));
+    res.status(200).json({ success: true, data: await reminder.reset(id, req.user) });
+  } catch (err) {
+    next(err);
   }
 });
 

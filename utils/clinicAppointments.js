@@ -141,7 +141,7 @@ async function shape(rows, { forDay }) {
   // a detail: if it can't be read, the appointments still show.
   const reminders = rows.length
     ? await prisma.appointmentReminder
-        .findMany({ where: { appointmentId: { in: rows.map((r) => r.id) } }, select: { appointmentId: true, appointmentAt: true, kind: true, status: true, response: true, createdAt: true }, orderBy: { createdAt: "asc" } })
+        .findMany({ where: { appointmentId: { in: rows.map((r) => r.id) }, OR: [{ status: { not: "RESET" } }, { response: { not: null } }] }, select: { appointmentId: true, appointmentAt: true, kind: true, status: true, response: true, createdAt: true }, orderBy: { createdAt: "asc" } })
         .catch((err) => { console.warn("[Appointments] reminders not read:", err.message.split("\n").pop()); return []; })
     : [];
   // Two per appointment at most (48h, 24h): the one answered wins, else the latest.
