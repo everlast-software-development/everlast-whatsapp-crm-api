@@ -16,8 +16,8 @@
 //     skips it; a send cut off half-way is never retried;
 //   - "test" mode only sends to appointments whose phone is a staff test phone;
 //   - patients who opted out on the line are skipped;
-//   - sending never writes to Dok32. A Confirm tap may (utils/dok32.js
-//     confirmByPatient), but leaves an appointment that is already confirmed.
+//   - sending never writes to Dok32. A Confirm tap does: Confirmed - D becomes
+//     Confirmed - W (utils/dok32.js confirmByPatient).
 // Settings: AppSetting "appointmentReminder" (Automated messages page).
 
 const prisma = require("../config/prisma");
@@ -282,8 +282,7 @@ async function handleTap({ number, conversation, customer, buttonPayload }) {
     await botReplied(conversation.id); // answered: nobody needs to reply
     // Nothing for an agent to do: the tap doesn't count as unread work.
     await prisma.conversation.update({ where: { id: conversation.id }, data: { unreadCount: 0 } }).catch(() => {});
-    // Already "Confirmed - D" stays so in Dok32; one staff set back to
-    // Unconfirmed since becomes "Confirmed - W" (utils/dok32.js confirmByPatient).
+    // In Dok32 it becomes "Confirmed - W" (utils/dok32.js confirmByPatient).
     let dok32Result;
     try {
       dok32Result = await require("./dok32").confirmByPatient(reminder.appointmentId, reminder.appointmentAt);

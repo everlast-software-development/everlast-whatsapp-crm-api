@@ -62,13 +62,14 @@ async function query(sql, params = []) {
 // ── Write 1: a patient confirmed ────────────────────────────────────────────
 // A patient tapped Confirm on an appointment reminder: the appointment's
 // status becomes "Confirmed - W" (707), with a status-history line, as Dok32
-// writes for a status change. Only when it is still Unconfirmed (31) or No
-// answer (60) and still at the time the reminder was about; anything else
-// (staff already confirmed, cancelled, moved, arrived) is left alone. One
-// transaction that rolls back unless exactly that one appointment changed.
+// writes for a status change. Only when it is Confirmed - D (70, the ones that
+// get the reminder; approved by the clinic 2026-12-30), Unconfirmed (31) or No
+// answer (60), and still at the time the reminder was about; anything else
+// (Confirmed - Hr, cancelled, moved, arrived) is left alone. One transaction
+// that rolls back unless exactly that one appointment changed.
 const CONFIRMED_W = 707;
-const ASKING = [31, 60];
-const CONFIRMED = { 70: "Confirmed - D", 76: "Confirmed - Hr", [CONFIRMED_W]: "Confirmed - W" };
+const ASKING = [70, 31, 60];
+const CONFIRMED = { 76: "Confirmed - Hr", [CONFIRMED_W]: "Confirmed - W" };
 async function confirmByPatient(appointmentId, appointmentAt) {
   if (!isConfigured()) throw new Dok32Unavailable("not configured");
   let client;
@@ -113,11 +114,9 @@ async function confirmByPatient(appointmentId, appointmentAt) {
 
 // ── Write 2: a patient chose a new time ─────────────────────────────────────
 // ONLY the appointments listed here may be moved by the CRM; Reschedule on any
-// other goes to an agent (utils/reschedule.js). The clinic approved moving test
-// appointments only (2026-12-29): real patients need its approval first.
-const MOVABLE_APPOINTMENTS = new Set([
-  "491416", // Mohamed Adel, the clinic's test appointment of 31/12/2026
-]);
+// other goes to an agent (utils/reschedule.js). Empty = every Reschedule goes to
+// an agent, as the clinic asked (2026-12-30). Adding one needs its approval.
+const MOVABLE_APPOINTMENTS = new Set([]);
 const canMove = (appointmentId) => MOVABLE_APPOINTMENTS.has(String(appointmentId));
 
 /**

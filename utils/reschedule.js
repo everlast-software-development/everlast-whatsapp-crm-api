@@ -1,3 +1,6 @@
+// SWITCHED OFF: no appointment may be moved by the CRM (dok32.canMove), so every
+// Reschedule goes to an agent.
+//
 // The chat after a patient taps Reschedule on an appointment reminder: they
 // choose a new day and time, the CRM checks Dok32 has room for that
 // appointment's own length (utils/clinicSlots.js), they confirm, and it is
