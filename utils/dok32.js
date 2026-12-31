@@ -61,15 +61,16 @@ async function query(sql, params = []) {
 
 // ── Write 1: a patient confirmed ────────────────────────────────────────────
 // A patient tapped Confirm on an appointment reminder: the appointment's
-// status becomes "Confirmed - W" (707), with a status-history line, as Dok32
+// status becomes "Confirmed - Hr" (76), with a status-history line, as Dok32
 // writes for a status change. Only when it is Confirmed - D (70, the ones that
 // get the reminder; approved by the clinic 2026-12-30), Unconfirmed (31) or No
 // answer (60), and still at the time the reminder was about; anything else
-// (Confirmed - Hr, cancelled, moved, arrived) is left alone. One transaction
-// that rolls back unless exactly that one appointment changed.
-const CONFIRMED_W = 707;
+// (already Confirmed - Hr or - W, cancelled, moved, arrived) is left alone. One
+// transaction that rolls back unless exactly that one appointment changed.
+// The clinic chose Confirmed - Hr on 2026-12-30; before, it was Confirmed - W.
+const CONFIRMED_HR = 76;
 const ASKING = [70, 31, 60];
-const CONFIRMED = { 76: "Confirmed - Hr", [CONFIRMED_W]: "Confirmed - W" };
+const CONFIRMED = { [CONFIRMED_HR]: "Confirmed - Hr", 707: "Confirmed - W" };
 async function confirmByPatient(appointmentId, appointmentAt) {
   if (!isConfigured()) throw new Dok32Unavailable("not configured");
   let client;
@@ -94,16 +95,16 @@ async function confirmByPatient(appointmentId, appointmentAt) {
 
     const upd = await client.query(
       `UPDATE ${SCHEMA}.clinic_patient_appointment SET statusid = $2, modifieddate = (now() AT TIME ZONE 'UTC') WHERE id = $1 AND statusid = ANY($3::bigint[]) AND deleted IS NOT TRUE`,
-      [appointmentId, CONFIRMED_W, ASKING],
+      [appointmentId, CONFIRMED_HR, ASKING],
     );
     if (upd.rowCount !== 1) return await leave(`expected to change 1 appointment, would have changed ${upd.rowCount}`);
     await client.query(
       `INSERT INTO ${SCHEMA}.clinic_patient_appointment_status_history (createddate, modifieddate, deleted, modifiedmemberid, appointmentid, statusid, moved, comment)
        VALUES ((now() AT TIME ZONE 'UTC'), (now() AT TIME ZONE 'UTC'), false, NULL, $1, $2, false, $3)`,
-      [appointmentId, CONFIRMED_W, "Confirmed by the patient on WhatsApp (CRM appointment reminder)"],
+      [appointmentId, CONFIRMED_HR, "Confirmed by the patient on WhatsApp (CRM appointment reminder)"],
     );
     await client.query("COMMIT");
-    return { changed: true, from: a.status, to: CONFIRMED_W };
+    return { changed: true, from: a.status, to: CONFIRMED_HR };
   } catch (err) {
     await client.query("ROLLBACK").catch(() => {});
     throw new Dok32Unavailable(err);

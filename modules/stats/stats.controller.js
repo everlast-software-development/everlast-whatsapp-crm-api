@@ -1,5 +1,6 @@
 const prisma = require("../../config/prisma");
 const places = require("../../utils/chatPlaces");
+const { waitingFor } = require("../../utils/conversationAssignment");
 const { Prisma } = require("@prisma/client");
 const { startOfLocalDay } = require("../supervision/supervision.controller");
 const { roleHasPermission } = require("../../config/permissions");
@@ -40,7 +41,7 @@ const getOverview = async (req, res, next) => {
       prisma.message.count({ where: { createdAt: { gte: sevenDaysAgo }, ...messageWhere(req) } }),
       prisma.conversation.groupBy({ by: ["status"], where: conversationWhere(req), _count: { id: true } }),
       // Patients waiting with nobody on their chat: the inbox's Waiting tab.
-      prisma.conversation.count({ where: { ...conversationWhere(req), ...places.waiting() } }),
+      prisma.conversation.count({ where: { ...conversationWhere(req), ...waitingFor(req.user) } }),
       // Customer and agent figures stay GLOBAL. A customer is one person
       // regardless of which line they wrote to, and agent presence is not a
       // property of a phone number. The response's `meta.scope` is what lets the

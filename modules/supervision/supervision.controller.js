@@ -111,15 +111,13 @@ const getOverview = async (req, res, next) => {
     const answeredNotResolved = {
       AND: [places.withAgents(), { awaitingReplySince: null, lastAgentReplyAt: { not: null } }, { OR: [{ outcome: null }, { NOT: { outcome: "FOLLOW_UP" } }] }],
     };
-    const [waitingChats, lateChats, ownedWaiting, followUpsDue, flowRunsToday, people, assignedOpen, quietOpen, repliesToday, recentResponses, unreadChats, browsingChats] = await Promise.all([
-      // Nobody is there for them: no owner, or their agent is offline. The
-      // inbox's Waiting tab, on every line.
+    const [waitingChats, ownedWaiting, followUpsDue, flowRunsToday, people, assignedOpen, quietOpen, repliesToday, recentResponses, unreadChats, browsingChats] = await Promise.all([
+      // Nobody is there for them: no owner, or their agent is offline. A
+      // supervisor's Waiting tab, on every line: the After 24h ones too.
       prisma.conversation.findMany({
-        where: { ...where, AND: [places.waiting()] },
-        select: { id: true, customerId: true, awaitingReplySince: true, assignedAgentId: true },
+        where: { ...where, AND: [places.needsAPerson()] },
+        select: { id: true, customerId: true, awaitingReplySince: true, assignedAgentId: true, lastCustomerMessageAt: true },
       }),
-      // The same, past the 24 hours: the After 24h tab.
-      prisma.conversation.findMany({ where: { ...where, AND: [places.after24h()] }, select: { id: true, customerId: true } }),
       // Patients waiting in a chat an agent owns, whether they are here or not.
       prisma.conversation.findMany({
         where: { ...where, AND: [places.withAgents(), { awaitingReplySince: { not: null } }] },
@@ -175,11 +173,13 @@ const getOverview = async (req, res, next) => {
     const withMinutes = (list) => list.map((c) => ({ ...c, minutes: workingMinutesBetween(c.awaitingReplySince, now) }));
     const waiting = withMinutes(waitingChats);
     const owned = withMinutes(ownedWaiting);
-    const nobodyThere = new Set([...waiting, ...lateChats].map((c) => c.id));
+    const inTime = waiting.filter((c) => !places.isAfter24h(c));
+    const nobodyThere = new Set(waiting.map((c) => c.id));
     const ownerHere = owned.filter((c) => !nobodyThere.has(c.id));
     // A patient on two lines counts once.
     const patients = (list) => new Set(list.map((c) => c.customerId)).size;
     const isOver = (c) => c.minutes >= SLA_MINUTES;
+    const longest = (list) => list.reduce((m, c) => Math.max(m, c.minutes), 0);
     const runs = flowRunsToday.map((r) => ({ ...r, state: flowState({ ...r, flow: null }, now.getTime()) }));
 
     const assignedMap = new Map(assignedOpen.map((g) => [g.assignedAgentId, g._count._all]));
@@ -219,16 +219,21 @@ const getOverview = async (req, res, next) => {
           unassignedWaiting: patients(waiting.filter((c) => !c.assignedAgentId)),
           // Their agent is offline: in Waiting too, so anyone can answer.
           agentOfflineWaiting: patients(waiting.filter((c) => c.assignedAgentId)),
-          // Nobody answered within 24 hours: not in Waiting, a tab of their own.
-          after24h: patients(lateChats),
-          goneCold: patients(lateChats), // its name before 2026-12-29, for pages opened before that
+          longestWaitMinutes: longest(waiting),
+          // Of those waiting, the ones nobody answered within 24 hours: also a
+          // tab of their own.
+          after24h: patients(waiting.filter(places.isAfter24h)),
+          goneCold: patients(waiting.filter(places.isAfter24h)), // its name before 2026-12-29, for pages opened before that
+          // The others, who can still be written to freely: the wall screen.
+          waitingInTime: patients(inTime),
+          waitingInTimeOverSla: patients(inTime.filter(isOver)),
+          longestInTimeMinutes: longest(inTime),
           // Waiting in a chat whose agent is here: that agent's to answer. An
           // offline agent's are in the two above.
           waitingWithAgents: patients(ownerHere),
           waitingWithAgentsOverSla: patients(ownerHere.filter(isOver)),
           answeredNotResolved: quietOpen.reduce((n, g) => n + g._count._all, 0),
           browsing: patients(browsingChats),
-          longestWaitMinutes: waiting.reduce((m, c) => Math.max(m, c.minutes), 0),
           droppedHalfwayToday: runs.filter((r) => r.state.droppedHalfway).length,
           flowsStartedToday: runs.length,
           followUpsDue,
@@ -250,17 +255,21 @@ const getOverview = async (req, res, next) => {
 // ─── GET /api/supervision/conversations ─────────────────────────────────────
 // ?filter= waiting | after_24h | with_agents | browsing | follow_up | resolved | all
 //   waiting:  &reason= &wait= &closing= &campaignId=   (after_24h: &reason= &campaignId=)
+//             &sort=longest: the longest wait first; else the newest message
+//             &late=0: without the After 24h ones (both for the wall screen)
 //   browsing: &interest= &campaignId= &active= &canWrite= &halfway=1
 // &agentId= <id> | unassigned   &numberId=   &search=   &days=   &page=
-// The places are the inbox's own (utils/chatPlaces.js). One row per PATIENT: if
+// The places are the inbox's own (utils/chatPlaces.js): Waiting has the After 24h
+// ones too, as in a supervisor's inbox. One row per PATIENT: if
 // they match on two lines, the first chat is the row and the others ride along
 // in `otherChats`. Pages count patients.
 const NEWEST = [{ lastMessageAt: { sort: "desc", nulls: "last" } }, { id: "desc" }];
 const LONGEST_WAIT = { awaitingReplySince: { sort: "asc", nulls: "last" } };
+// Whoever wrote last first.
+const NEWEST_FROM_PATIENT = [{ lastCustomerMessageAt: { sort: "desc", nulls: "last" } }, { id: "desc" }];
 const PLACES = {
-  waiting: { where: places.waiting, orderBy: [LONGEST_WAIT, { id: "asc" }], filters: true },
-  // Whoever just passed the 24 hours first.
-  after_24h: { where: places.after24h, orderBy: [{ lastCustomerMessageAt: { sort: "desc", nulls: "last" } }, { id: "desc" }], filters: true },
+  waiting: { where: places.needsAPerson, orderBy: NEWEST_FROM_PATIENT, filters: true },
+  after_24h: { where: places.after24h, orderBy: NEWEST_FROM_PATIENT, filters: true },
   // Patients still waiting for their agent first.
   with_agents: { where: places.withAgents, orderBy: [LONGEST_WAIT, ...NEWEST] },
   browsing: { where: places.browsing, orderBy: [{ browsingAt: { sort: "desc", nulls: "last" } }, { id: "desc" }], filters: true },
@@ -303,8 +312,9 @@ const getConversations = async (req, res, next) => {
     const scope = scopeFilter(req);
     const where = { ...scope, AND: [await place.where(scope.whatsappNumberId)] };
     if (place.filters) where.AND.push(...places.filterConditions(req.query));
+    if (place === PLACES.waiting && req.query.late === "0") where.AND.push(places.waiting());
     if (place === PLACES.browsing && req.query.halfway === "1") where.id = { in: await droppedHalfwayIds(now) };
-    const { orderBy } = place;
+    const orderBy = place === PLACES.waiting && req.query.sort === "longest" ? [LONGEST_WAIT, { id: "asc" }] : place.orderBy;
 
     const matching = await prisma.conversation.findMany({ where, orderBy, select: { id: true, customerId: true }, take: 5000 });
     const order = [];
@@ -434,9 +444,9 @@ const getFilterOptions = async (req, res, next) => {
 };
 
 // ─── GET /api/supervision/conversations/:id ─────────────────────────────────
-// Everything about one chat for the side panel: latest messages, when the
-// patient waited and how long each reply took, flow progress, outcome,
-// notes, assignment history.
+// Everything about one chat for the side panel: latest messages, the agents who
+// wrote in it, when the patient waited and how long each reply took, flow
+// progress, outcome, notes, assignment history.
 const getConversationTimeline = async (req, res, next) => {
   try {
     const id = parseInt(req.params.id);
@@ -504,6 +514,20 @@ const getConversationTimeline = async (req, res, next) => {
 
     const journey = await patientJourney(conversation);
 
+    // Every agent who wrote in the whole chat (not only the messages above),
+    // the latest one first.
+    const wrote = await prisma.message.groupBy({
+      by: ["senderId"],
+      where: { conversationId: id, senderType: "AGENT", senderId: { not: null }, deletedAt: null },
+      _count: { _all: true },
+      _max: { createdAt: true },
+    });
+    const writers = wrote.length ? await prisma.user.findMany({ where: { id: { in: wrote.map((w) => w.senderId) } }, ...PERSON }) : [];
+    const agents = wrote
+      .map((w) => ({ user: writers.find((u) => u.id === w.senderId), messages: w._count._all, lastAt: w._max.createdAt }))
+      .filter((w) => w.user)
+      .sort((a, b) => b.lastAt - a.lastAt);
+
     const waitingMinutes =
       conversation.awaitingReplySince && conversation.status !== "RESOLVED" ? workingMinutesBetween(conversation.awaitingReplySince, now) : null;
 
@@ -517,6 +541,7 @@ const getConversationTimeline = async (req, res, next) => {
         messages,
         hasOlder,
         otherChats,
+        agents,
         waits: waits.reverse(),
         // The campaign, taps and answers that led here, and when they asked for an agent.
         journey,

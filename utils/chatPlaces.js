@@ -7,7 +7,9 @@
 //                chat has no owner, or its owner is offline. Agents see who is
 //                there but can't open them (utils/conversationAssignment.js)
 //   after_24h    the same, but they last wrote over 24 hours ago: WhatsApp only
-//                lets us send a template, so no one is given them automatically
+//                lets us send a template, so no one is given them automatically.
+//                Whoever leads the team deals with these (a template, a phone
+//                call, resolve), so THEIR Waiting lists them too: needsAPerson
 //   with_agents  an agent owns it (that agent's "My chats")
 //   browsing     nobody owns it and nobody is waited for: they only tapped our
 //                buttons and the flow answered
@@ -32,8 +34,10 @@ const OWNER_AWAY = { assignedAgent: { is: { OR: [{ status: "OFFLINE" }, { isActi
 const NOBODY_THERE = { OR: [{ assignedAgentId: null }, OWNER_AWAY] };
 
 const NEEDS_A_PERSON = [NOT_RESOLVED, { awaitingReplySince: { not: null } }, NOBODY_THERE];
+const needsAPerson = () => ({ AND: NEEDS_A_PERSON });
 const waiting = () => ({ AND: [...NEEDS_A_PERSON, { lastCustomerMessageAt: { gt: new Date(Date.now() - DAY) } }] });
 const after24h = () => ({ AND: [...NEEDS_A_PERSON, { OR: [{ lastCustomerMessageAt: null }, { lastCustomerMessageAt: { lte: new Date(Date.now() - DAY) } }] }] });
+const isAfter24h = ({ lastCustomerMessageAt }) => !lastCustomerMessageAt || lastCustomerMessageAt.getTime() <= Date.now() - DAY;
 // Either of the two, for one chat already read: agents can't open it. Needs PLACE_FIELDS.
 const PLACE_FIELDS = { status: true, awaitingReplySince: true, assignedAgentId: true, assignedAgent: { select: { status: true, isActive: true } } };
 const isWaiting = ({ status, awaitingReplySince, assignedAgent }) =>
@@ -130,7 +134,7 @@ async function filterOptions(where) {
 
 module.exports = {
   NOT_RESOLVED, NOBODY_THERE, UNREAD,
-  waiting, after24h, withAgents, browsing, followUps, resolved,
+  needsAPerson, waiting, after24h, isAfter24h, withAgents, browsing, followUps, resolved,
   PLACE_FIELDS, isWaiting, openableBy,
   filterConditions, filterOptions,
 };

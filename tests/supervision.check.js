@@ -161,9 +161,9 @@ async function supervisionViews(convId) {
 
   // A patient waiting 45 minutes, assigned to the agent; one waiting 5 minutes, unassigned.
   const long = await patientWrites(phone(), "Hello??");
-  await prisma.conversation.update({ where: { id: long.id }, data: { awaitingReplySince: new Date(Date.now() - 45 * MIN), assignedAgentId: agent.id } });
+  await prisma.conversation.update({ where: { id: long.id }, data: { awaitingReplySince: new Date(Date.now() - 45 * MIN), lastCustomerMessageAt: new Date(Date.now() - 45 * MIN), assignedAgentId: agent.id } });
   const short = await patientWrites(phone(), "hi");
-  await prisma.conversation.update({ where: { id: short.id }, data: { awaitingReplySince: new Date(Date.now() - 5 * MIN) } });
+  await prisma.conversation.update({ where: { id: short.id }, data: { awaitingReplySince: new Date(Date.now() - 5 * MIN), lastCustomerMessageAt: new Date(Date.now() - 5 * MIN) } });
 
   // A flow run that finished; one that stopped halfway.
   const flow = await prisma.flow.create({ data: { name: "SV flow", graph: { nodes: [], edges: [] }, createdById: supervisor.id } });
@@ -205,7 +205,9 @@ async function supervisionViews(convId) {
   const rows = waiting.body?.data || [];
   const iLong = rows.findIndex((r) => r.id === long.id);
   const iShort = rows.findIndex((r) => r.id === short.id);
-  check("'waiting' lists the longest wait first", iLong !== -1 && iShort !== -1 && iLong < iShort, `positions ${iShort}, ${iLong}`);
+  check("'waiting' lists the newest first", iLong !== -1 && iShort !== -1 && iShort < iLong, `positions ${iShort}, ${iLong}`);
+  const wall = (await call(sup.getConversations, q({ filter: "waiting", sort: "longest" }))).body.data.map((r) => r.id);
+  check("…and the wall screen the longest wait first", wall.includes(long.id) && wall.indexOf(long.id) < wall.indexOf(short.id), wall.join());
   check("…flags the one over 30 minutes", rows[iLong]?.overSla === true && rows[iShort]?.overSla === false, `${rows[iLong]?.waitingMinutes}m / ${rows[iShort]?.waitingMinutes}m`);
   const mine = await call(sup.getConversations, q({ filter: "waiting", agentId: String(agent.id) }));
   check("filter by agent", mine.body.data.every((r) => r.assignedAgent?.id === agent.id) && mine.body.data.some((r) => r.id === long.id));
@@ -222,11 +224,14 @@ async function supervisionViews(convId) {
   await prisma.conversation.update({ where: { id: cold.id }, data: { awaitingReplySince: new Date(Date.now() - 48 * 60 * MIN), lastMessageAt: new Date(Date.now() - 48 * 60 * MIN), lastCustomerMessageAt: new Date(Date.now() - 48 * 60 * MIN) } });
   const w2 = await call(sup.getConversations, q({ filter: "waiting" }));
   const c2 = await call(sup.getConversations, q({ filter: "after_24h" }));
-  check("a patient past the 24 hours isn't in 'waiting'…", !w2.body.data.some((r) => r.id === cold.id) && w2.body.data.some((r) => r.id === short.id));
-  check("…but in 'after_24h', without those who can still be answered", c2.body.data.some((r) => r.id === cold.id) && !c2.body.data.some((r) => r.id === short.id));
+  const w3 = await call(sup.getConversations, q({ filter: "waiting", sort: "longest", late: "0" }));
+  const place = (r, c) => r.body.data.findIndex((x) => x.id === c.id);
+  check("a patient past the 24 hours is in 'waiting' too, under the newer ones", place(w2, short) !== -1 && place(w2, short) < place(w2, cold));
+  check("…but not on the wall screen", place(w3, cold) === -1 && place(w3, short) !== -1);
+  check("…and in 'after_24h', without those who can still be answered", c2.body.data.some((r) => r.id === cold.id) && !c2.body.data.some((r) => r.id === short.id));
   const ov2 = await call(sup.getOverview, q({}));
   // Each count is exactly its tab (patients).
-  check("…and each tab has its own number", ov2.body.data.kpis.after24h >= 1 && ov2.body.data.kpis.after24h === c2.body.pagination.total && ov2.body.data.kpis.waiting === w2.body.pagination.total, JSON.stringify(ov2.body.data.kpis) + ` / tabs ${w2.body.pagination.total} ${c2.body.pagination.total}`);
+  check("…and each tab has its own number", ov2.body.data.kpis.after24h >= 1 && ov2.body.data.kpis.after24h === c2.body.pagination.total && ov2.body.data.kpis.waiting === w2.body.pagination.total && ov2.body.data.kpis.waitingInTime === w3.body.pagination.total && ov2.body.data.kpis.longestWaitMinutes >= ov2.body.data.kpis.longestInTimeMinutes, JSON.stringify(ov2.body.data.kpis) + ` / tabs ${w2.body.pagination.total} ${c2.body.pagination.total}`);
 
   // The same patient on a second line: one row, the other chat attached.
   const second = await prisma.whatsAppNumber.create({ data: { label: "Supervision check B", phoneNumberId: PNID + "_b", wabaId: "waba_sv", tokenEnvKey: "WHATSAPP_TOKEN_SUPERVISIONCHECK" } });
@@ -235,8 +240,8 @@ async function supervisionViews(convId) {
   const all = await call(sup.getConversations, req(supervisor, { query: { filter: "waiting" } }));
   const rowsFor = all.body.data.filter((r) => r.customer.id === long.customerId);
   check("a patient on two lines is ONE row", rowsFor.length === 1, `${rowsFor.length} rows`);
-  // The longer wait (the second line) is the row.
-  check("…with the other line's chat attached", rowsFor[0]?.id === twin.id && rowsFor[0]?.otherChats?.some((o) => o.id === long.id && o.whatsappNumber.id === ctx.number.id));
+  // The line they wrote on last is the row.
+  check("…with the other line's chat attached", rowsFor[0]?.id === long.id && rowsFor[0]?.otherChats?.some((o) => o.id === twin.id && o.whatsappNumber.id === second.id));
   const tl2 = await call(sup.getConversationTimeline, req(supervisor, { params: { id: String(long.id) } }));
   check("…and the detail pane lists their chat on the other line", tl2.body.data.otherChats.some((o) => o.id === twin.id));
 
@@ -247,6 +252,9 @@ async function supervisionViews(convId) {
   const tl = await call(sup.getConversationTimeline, req(supervisor, { params: { id: String(convId) } }));
   const t = tl.body?.data;
   check("timeline: latest messages with who sent them", t && t.messages.length >= 4 && t.messages.some((m) => m.senderType === "AGENT" && m.sender?.id === agent.id));
+  const wrote = await prisma.message.count({ where: { conversationId: convId, senderType: "AGENT", senderId: agent.id } });
+  check("timeline: every agent who wrote, with how many messages", t && t.agents.length >= 1 && t.agents.find((a) => a.user.id === agent.id)?.messages === wrote && !("passwordHash" in t.agents[0].user), JSON.stringify(t?.agents));
+  check("timeline: nobody listed when no agent wrote", (await call(sup.getConversationTimeline, req(supervisor, { params: { id: String(short.id) } }))).body.data.agents.length === 0);
   check("timeline: each wait and how long the reply took", t && t.waits.some((w) => w.repliedBy && w.minutes >= 0) && t.waits.some((w) => w.stillWaiting === false));
   check("timeline: notes and history", t && t.notes.length >= 1 && t.history.some((h) => h.action === "conversation.outcome_set"));
 }

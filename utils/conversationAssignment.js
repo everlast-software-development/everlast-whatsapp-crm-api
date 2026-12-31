@@ -4,7 +4,7 @@
 
 const { roleHasPermission } = require("../config/permissions");
 const AppError = require("./AppError");
-const { isWaiting } = require("./chatPlaces");
+const { isWaiting, waiting, needsAPerson } = require("./chatPlaces");
 
 // The fields every assignment response and socket event carries about the owner.
 const ASSIGNEE_SELECT = { id: true, name: true, username: true };
@@ -33,6 +33,8 @@ function isAssignable(user) {
 // mis-click. Replying in a colleague's chat has its own rules (sendGate.js).
 
 const leadsTeam = (user) => roleHasPermission(user?.role, "team:supervise");
+/** This person's Waiting list. For those who lead the team it has the After 24h ones too. */
+const waitingFor = (user) => (leadsTeam(user) ? needsAPerson() : waiting());
 const ownerName = (owner) => (owner ? owner.name || owner.username : "a colleague");
 
 // ── Who may open a chat ─────────────────────────────────────────────────────
@@ -108,5 +110,5 @@ function assertMayAssign(conversation, user, targetId, { confirmTakeover = false
 
 module.exports = {
   ASSIGNEE_SELECT, isAssignable, canOwnChats,
-  leadsTeam, isLocked, assertMayOpen, assertMayChangeChat, assertMayAssign,
+  leadsTeam, waitingFor, isLocked, assertMayOpen, assertMayChangeChat, assertMayAssign,
 };

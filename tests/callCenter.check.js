@@ -366,7 +366,8 @@ async function givingChats({ aya, omar, lead, admin }) {
   check("nobody online: they stay in Waiting", (await owner(c5)) === null && (await inView(lead, "waiting", c5)));
   const old = await writes(phone(), "old");
   await prisma.conversation.update({ where: { id: old.id }, data: { lastCustomerMessageAt: new Date(Date.now() - 25 * 3600_000), awaitingReplySince: new Date(Date.now() - 25 * 3600_000) } });
-  check("past the 24 hours: out of Waiting, in After 24h", !(await inView(lead, "waiting", old)) && (await inView(lead, "after_24h", old)) && !(await inView(lead, "after_24h", c5)));
+  check("past the 24 hours: in After 24h", (await inView(lead, "after_24h", old)) && !(await inView(lead, "after_24h", c5)));
+  check("…still in a supervisor's Waiting, out of an agent's", (await inView(lead, "waiting", old)) && !(await inView(one, "waiting", old)) && (await inView(one, "waiting", c5)));
   const oldRow = (await call(conv.getAllConversations, req(one, { query: { view: "after_24h" } }))).data.find((r) => r.id === old.id);
   check("an agent sees they are there, not what they wrote", oldRow?.locked === true && oldRow.lastMessage === null, JSON.stringify(oldRow));
   await clean2([c1, c2, c3, c4]);
@@ -498,7 +499,10 @@ async function supervision({ aya, omar, lead, admin }) {
   const over = (await call(sup.getOverview, { ...req(lead), ...q })).data;
   const counts = (await call(conv.getConversationCounts, req(aya))).data;
   const total = async (filter) => (await call(sup.getConversations, { ...req(lead), query: { ...q.query, filter } })).body.pagination.total;
-  check("Waiting is the same number everywhere", over.kpis.waiting === counts.waiting && (await total("waiting")) === counts.waiting, `${over.kpis.waiting} ${counts.waiting}`);
+  const leadCounts = (await call(conv.getConversationCounts, req(lead))).data;
+  const lineCount = (await call(conv.getLineCounts, req(lead))).data.find((l) => l.id === number.id)?.waiting;
+  check("Waiting is the same number everywhere a supervisor looks", over.kpis.waiting === leadCounts.waiting && (await total("waiting")) === leadCounts.waiting && lineCount === leadCounts.waiting, `${over.kpis.waiting} ${leadCounts.waiting} ${lineCount}`);
+  check("an agent's has those within 24 hours only, like the wall screen", over.kpis.waitingInTime === counts.waiting && counts.waiting + counts.after_24h === leadCounts.waiting, `${over.kpis.waitingInTime} ${counts.waiting} ${counts.after_24h} ${leadCounts.waiting}`);
   check("so is After 24h", over.kpis.after24h === counts.after_24h && (await total("after_24h")) === counts.after_24h && counts.after_24h > 0, `${over.kpis.after24h} ${counts.after_24h}`);
   const everything = await prisma.conversation.count({ where: { whatsappNumberId: number.id, hiddenUntilReply: false } });
   check("All has its number too", counts.all === everything && counts.all > counts.waiting, `${counts.all} ${everything}`);
@@ -525,7 +529,7 @@ async function supervision({ aya, omar, lead, admin }) {
   const away = await kpis();
   await status(aya, "ONLINE");
   check("a patient is counted once: with their agent, or in Waiting while the agent is offline",
-    here.waitingWithAgents > away.waitingWithAgents && here.waiting + here.after24h + here.waitingWithAgents === away.waiting + away.after24h + away.waitingWithAgents,
+    here.waitingWithAgents > away.waitingWithAgents && here.waiting + here.waitingWithAgents === away.waiting + away.waitingWithAgents,
     JSON.stringify([here.waiting, here.waitingWithAgents, away.waiting, away.waitingWithAgents]));
 
   const one = await call(conv.getConversation, req(aya, { params: { id: String(owned.id) } }));

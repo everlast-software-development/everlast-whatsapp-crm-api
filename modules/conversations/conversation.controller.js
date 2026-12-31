@@ -2,7 +2,7 @@ const prisma = require("../../config/prisma");
 const AppError = require("../../utils/AppError");
 const { emitToNumber } = require("../../utils/socket");
 const logAudit = require("../../utils/audit");
-const { ASSIGNEE_SELECT, isAssignable, leadsTeam, isLocked, assertMayOpen, assertMayAssign, assertMayChangeChat } = require("../../utils/conversationAssignment");
+const { ASSIGNEE_SELECT, isAssignable, leadsTeam, waitingFor, isLocked, assertMayOpen, assertMayAssign, assertMayChangeChat } = require("../../utils/conversationAssignment");
 const { setOwner, tellNewOwner } = require("../../utils/handOver");
 const { autoAssign, nextFor } = require("../../utils/autoAssign");
 const { noteTyping } = require("../../utils/chatPresence");
@@ -23,9 +23,10 @@ const FOLLOW_UP_SET = { outcome: "FOLLOW_UP" };
 const VIEWS = {
   // Everything, resolved included: the All tab, and what search looks through.
   all: () => ({}),
-  // Needs a person and nobody is there for them. Longest wait first. Agents see
-  // these rows but can't open them (asRow, below).
-  waiting: places.waiting,
+  // Needs a person and nobody is there for them. Newest first. Agents see
+  // these rows but can't open them (asRow, below), and only the ones they could
+  // be given; supervisors and admins see the After 24h ones here as well.
+  waiting: (req) => waitingFor(req.user),
   // The same, too late to write to freely: only a template can be sent.
   after_24h: places.after24h,
   // Chats I own: those the patient is waiting in first, then the quiet ones. A
@@ -40,7 +41,7 @@ const VIEWS = {
   // Closed matters. A patient writing again reopens the chat.
   resolved: places.resolved,
   // Tabs removed on 2026-12-29, still asked for by pages opened before that.
-  unassigned: places.waiting,
+  unassigned: (req) => waitingFor(req.user),
   campaign_replies: () => ({ AND: [places.NOT_RESOLVED, { lastCampaignId: { not: null } }] }),
 };
 // Postgres puts NULL first in a plain DESC sort — without `nulls: "last"`,
@@ -49,10 +50,11 @@ const VIEWS = {
 // above every real, active conversation.
 const NEWEST = { lastMessageAt: { sort: "desc", nulls: "last" } };
 const LONGEST_WAIT = { awaitingReplySince: { sort: "asc", nulls: "last" } };
+// Whoever wrote last first (as on Supervision).
+const NEWEST_FROM_PATIENT = [{ lastCustomerMessageAt: { sort: "desc", nulls: "last" } }, { id: "desc" }];
 const ORDER = {
-  waiting: [LONGEST_WAIT, { id: "asc" }],
-  // Whoever just passed the 24 hours first.
-  after_24h: [{ lastCustomerMessageAt: { sort: "desc", nulls: "last" } }, { id: "desc" }],
+  waiting: NEWEST_FROM_PATIENT,
+  after_24h: NEWEST_FROM_PATIENT,
   mine: [LONGEST_WAIT, NEWEST],
   browsing: [{ browsingAt: { sort: "desc", nulls: "last" } }, { id: "desc" }],
   follow_ups: { followUpAt: { sort: "asc", nulls: "last" } },
@@ -301,7 +303,7 @@ const getLineCounts = async (req, res, next) => {
     // Work this person can do something about: an agent's own chats; for those
     // who lead the team, everyone's.
     const mine = leadsTeam(req.user) ? {} : { assignedAgentId: req.user.id };
-    const waitingHere = leadsTeam(req.user) ? places.waiting() : { ...places.NOT_RESOLVED, awaitingReplySince: { not: null } };
+    const waitingHere = leadsTeam(req.user) ? waitingFor(req.user) : { ...places.NOT_RESOLVED, awaitingReplySince: { not: null } };
     const perLine = (where) => prisma.conversation.groupBy({ by: ["whatsappNumberId"], where: { whatsappNumberId: { in: lines.map((l) => l.id) }, AND: [where, mine] }, _count: { _all: true } });
     const [unread, waiting] = await Promise.all([perLine(places.UNREAD), perLine(waitingHere)]);
     const m = (rows) => new Map(rows.map((r) => [r.whatsappNumberId, r._count._all]));
